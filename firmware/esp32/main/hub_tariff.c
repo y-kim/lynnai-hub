@@ -33,6 +33,7 @@
 #include "hub_plugins.h"
 #include "hub_rinnai.h"
 #include "hub_tariff.h"
+#include "hub_bbox.h"
 #include "hub_wifi.h"
 
 static const char *TAG = "HUB_TARIFF";
@@ -44,7 +45,12 @@ extern const char gas_ca_pem_end[]   asm("_binary_gas_ca_pem_end");
 #define FETCH_OK_S    (12 * 3600)
 #define FETCH_RETRY_S 15
 /* 부팅 직후엔 보일러·각방 연결의 TLS 핸드셰이크가 몰려 힙이 빠듯하다 — 그게 끝난 뒤에 조회를 시작한다 */
-#define FIRST_DELAY_S 40
+/* 첫 조회는 부팅이 안정된 뒤에: 적어도 STABLE_MIN_S 지났고, 기기 TLS 핸드셰이크가 STABLE_QUIET_S 동안 없었고, 힙이
+ * TLS_MIN_FREE 이상일 때. 부팅 40초에 고정으로 시작하던 때는 기기 연결·OTA 확정과 겹쳐 최저 힙이 9KB 까지 내려갔다
+ * (2026-11-29). STABLE_MAX_S 가 지나면 더 기다리지 않는다(그래도 조회마다 tls_room 이 메모리를 본다). */
+#define STABLE_MIN_S   60
+#define STABLE_QUIET_S 20
+#define STABLE_MAX_S   300
 #define TLS_MIN_FREE  44000      /* HTTPS 한 번에 40KB 남짓 쓴다. 이만큼 남아 있을 때만 시작 */
 #define WAKE_S        600
 #define FIN_THROTTLE_S 3600          /* 마감 재시도는 한 시간에 한 번 */
@@ -184,9 +190,13 @@ static void mon_load(void)
     mon2_blob_t *old = calloc(1, sizeof(mon2_blob_t));
     size_t n = sizeof(*bl), n2 = sizeof(*old);
     bool moved = false;
-    if (bl && nvs_get_blob(h, "tmon3", bl, &n) == ESP_OK && n == sizeof(*bl) && bl->n <= MON_MAX) {
+    esp_err_t ge = bl ? nvs_get_blob(h, "tmon3", bl, &n) : ESP_ERR_NO_MEM;
+    if (ge == ESP_OK && n == sizeof(*bl) && bl->n <= MON_MAX) {
         s_mon_n = bl->n;
         memcpy(s_mon, bl->m, sizeof(s_mon));
+    } else if (ge != ESP_ERR_NVS_NOT_FOUND) {        /* 있는데 못 읽음: 기록에 남긴다(아래 months_update 가 덮어쓰지 않게 막는다) */
+        ESP_LOGE(TAG, "월별 기록(tmon3)을 읽지 못함: %s (크기 %u/%u)", esp_err_to_name(ge), (unsigned)n, (unsigned)sizeof(*bl));
+        hub_bbox_note("tariff: tmon3 read failed %s n=%u", esp_err_to_name(ge), (unsigned)n);
     } else if (old && nvs_get_blob(h, "tmon2", old, &n2) == ESP_OK && n2 == sizeof(*old) && old->n <= MON_MAX) {
         s_mon_n = old->n;                                 /* 옛 기록: 계량기 기준으로 옮긴다 */
         memset(s_mon, 0, sizeof(s_mon));
@@ -607,6 +617,27 @@ static void months_update(void)
     memcpy(s_last_mac, mac3, 3);
     s_last_l = cur_l;
     bool same = cur && cur->src == src && !memcmp(cur->mac3, mac3, 3) && cur_l >= cur->start_l && !dropped;
+    if (!cur) {
+        /* 기록이 하나도 없다: 처음 쓰는 허브가 아니면(플래시에 기록이 있는데 메모리에 없음) 새로 시작해 덮어쓰지 않는다 —
+         * 2026-11-28 23:57 부팅에서 까닭 모르게 이번 기간이 0 부터 다시 시작해 34 ㎥ 를 잃었다(되살림: fixuse) */
+        nvs_handle_t h;
+        size_t bn = 0;                    /* 플래시의 기록 크기(없으면 0) */
+        if (nvs_open(NS, NVS_READONLY, &h) == ESP_OK) {
+            if (nvs_get_blob(h, "tmon3", NULL, &bn) != ESP_OK) {
+                bn = 0;
+            }
+            nvs_close(h);
+        }
+        if (bn) {
+            xSemaphoreGive(s_lock);
+            ESP_LOGE(TAG, "월별 기록이 메모리에 없는데 플래시에는 있음(%u B) — 다시 읽음, 새로 시작하지 않음", (unsigned)bn);
+            hub_bbox_note("tariff: no months in RAM but tmon3 stored (%u B) - reload", (unsigned)bn);
+            mon_load();
+            return;
+        }
+        ESP_LOGW(TAG, "월별 기록 없음 — 이번 기간을 지금(%lu L)부터 새로 셈", (unsigned long)cur_l);
+        hub_bbox_note("tariff: new months record from %lu L", (unsigned long)cur_l);
+    }
     if (!cur || cur->ym != key) {
         if (cur) {                        /* 이전 기간 끝 → 마감 대기(final=0). 기준이 바뀌었으면 마지막으로 센 값 그대로 */
             if (same) cur->use_l = cur->carry_l + (cur_l - cur->start_l);
@@ -627,6 +658,8 @@ static void months_update(void)
          * 그때까지 센 양은 두고 새 기준의 지금 값부터 이어 센다 */
         ESP_LOGI(TAG, "사용량 기준 %s → %s (이번 기간 %.1f ㎥ 이어서)", cur->src == SRC_BOILER ? "보일러" : "계량기",
                  src == SRC_BOILER ? "보일러" : "계량기", cur->use_l / 1000.0);
+        hub_bbox_note("tariff: rebase src %d->%d live=%d dropped=%d use=%lu start=%lu cur=%lu", cur->src, src, s_use_live,
+                      dropped, (unsigned long)cur->use_l, (unsigned long)cur->start_l, (unsigned long)cur_l);
         /* 이어 붙일 양: 이번 부팅에 한 번이라도 센 값이면 그것, 아니면(부팅 직후 첫 셈) 옛 기준으로 지금 값을 셈해 본다 —
          * 계량기 사용량은 플래시에 저장하지 않아(펄스마다 쓰면 닳는다) 저장된 use_l 은 낡았다 */
         if (!s_use_live && cur->src == SRC_METER && !dropped) {
@@ -702,10 +735,30 @@ static void finalize_pending(void)
 }
 
 /* ---------------------------------------------------------------- 태스크 */
+static void wait_boot_stable(void)
+{
+    int quiet = 0;
+    for (;;) {
+        int up = (int)(esp_timer_get_time() / 1000000);
+        bool calm = !hub_proxy_handshaking() && esp_get_free_heap_size() >= TLS_MIN_FREE;
+        quiet = calm ? quiet + 1 : 0;
+        if (up >= STABLE_MIN_S && quiet >= STABLE_QUIET_S) {
+            ESP_LOGI(TAG, "부팅 안정(%d초, 남은 힙 %lu B) — 요금 조회 시작", up, (unsigned long)esp_get_free_heap_size());
+            return;
+        }
+        if (up >= STABLE_MAX_S) {
+            ESP_LOGW(TAG, "부팅 %d초까지 안정되지 않음(남은 힙 %lu B) — 요금 조회를 시작(조회마다 메모리를 다시 봄)", up,
+                     (unsigned long)esp_get_free_heap_size());
+            return;
+        }
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}
+
 static void tariff_task(void *arg)
 {
     (void)arg;
-    vTaskDelay(pdMS_TO_TICKS(FIRST_DELAY_S * 1000));
+    wait_boot_stable();
     int64_t last_fetch_us = 0;
     for (;;) {
         /* 요금 서버(구역 목록·단가 받기, 기간 끝 청구액 확인)는 셀 것이 있을 때만 — 가스 계량기 플러그인을 켰거나

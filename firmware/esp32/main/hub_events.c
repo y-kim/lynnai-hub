@@ -28,7 +28,7 @@
 #include "hub_portal.h"
 #include "hub_zb_rinnai.h"
 
-#define RING 256
+#define RING 128              /* 기록기가 30초마다 가져간다 — 128개면 몇 시간치(2026-11-29 힙 줄이기: 256 → 128, 4KB) */
 
 typedef struct {
     uint32_t seq;

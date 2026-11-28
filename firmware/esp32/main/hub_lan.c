@@ -864,6 +864,12 @@ static void ssdp_task(void *arg)
         if (strncmp(buf, "M-SEARCH", 8) || (!strstr(buf, SSDP_ST) && !strstr(buf, "ssdp:all"))) {
             continue;
         }
+        /* 찾기 응답은 스마트홈 LAN 통로를 켰을 때만. 멀티허브(중심/위성)라서 LAN 이 떠 있을 뿐인 허브가 답하면
+         * SmartThings LAN 드라이버·HA 가 그 허브를 찾아 쓸 수 없는 기기를 만든다(2026-11-29: LAN 을 끈 위성이 'LYNNAI Hub
+         * (LAN)' 으로 잡힘). 위성은 중심 허브를 IP 로 부르므로 찾기가 필요 없다. 설정을 바꾸면 바로 따른다 */
+        if (!(hub_uplink_mask() & HUB_UPLINK_LAN)) {
+            continue;
+        }
         char rsp[400];
         int k = snprintf(rsp, sizeof(rsp),
                          "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=1800\r\nEXT:\r\n"

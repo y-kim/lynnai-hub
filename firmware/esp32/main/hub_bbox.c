@@ -37,11 +37,13 @@ static const char *TAG = "HUB_BBOX";
 
 /* Zigbee 와 관련된 줄(스택·가입 처리·이 모듈의 메모)은 따로 담는다. 한 버퍼에 섞었더니 Wi-Fi·프록시 로그에 밀려
  * 정작 재가입 줄이 남지 않았다(2026-11-21 첫 시험). */
-#define ZHEAD_CAP 2560          /* Zigbee 줄: 부팅 앞부분(덮어쓰지 않음) */
-#define ZTAIL_CAP 5120          /* Zigbee 줄: 마지막 부분(고리) */
-#define GTAIL_CAP 2560          /* 그 밖의 줄: 마지막 부분(고리) */
+/* 크기: 두 부팅치(이번·직전)를 재시작해도 남는 RAM 에 두므로 그만큼 힙이 준다. 재가입 조사 때 10KB/칸이던 것을
+ * 2026-11-29 힙이 바닥나(BearSSL·난방수 온도계) 7KB/칸으로 줄였다 — 6KB 를 돌려받음 */
+#define ZHEAD_CAP 2048          /* Zigbee 줄: 부팅 앞부분(덮어쓰지 않음) */
+#define ZTAIL_CAP 3072          /* Zigbee 줄: 마지막 부분(고리) */
+#define GTAIL_CAP 2048          /* 그 밖의 줄: 마지막 부분(고리) */
 #define BB_LINE 200
-#define MAGIC    0x62627832u    /* "bbx2" */
+#define MAGIC    0x62627833u    /* "bbx3" — 칸 크기가 바뀌면 올린다(옛 칸을 새 모양으로 읽지 않게) */
 #define HIST_N   48
 #define FC_TICK_MS 5000
 
@@ -320,7 +322,7 @@ static void radio_into(rec_t *e)
  * 전에 0.17초 만에 NWK 0xc3 = 붙을 부모 없음). 허브가 직접 스캔해 들리는 비콘을 적는다:
  *   - 가입 실패 직후 자동으로 몇 번(그 순간 비콘이 안 들리는지, 들리는데 '단말 받을 자리 없음'인지)
  *   - GET /api/v1/zbscan?n=.. 로 붙어 있는 동안에도(재부팅 없이 수신률을 잰다) */
-#define PROBE_TXT 3072
+#define PROBE_TXT 1024          /* 스캔 결과 글(줄 몇 개) — 3KB 였다(2026-11-29 힙 줄이기) */
 typedef struct {
     uint8_t n, dur, alt, pause;     /* 횟수, 스캔 시간 지수, 홀수 번째는 dur+2 로, Wi-Fi 를 멈추고 */
     uint16_t gap_ms;
@@ -1152,6 +1154,9 @@ esp_err_t hub_bbox_http(httpd_req_t *req)
     }
     if (all || !strcmp(part, "cur")) {
         send_slot(req, s_nv.cur, true, "this boot");
+    }
+    if (!strcmp(part, "tls")) {                      /* 기기가 제안한 TLS 판·암호 방식(라이브러리 바꿀 때 근거) */
+        hub_proxy_tls_text(req);
     }
     if (!strcmp(part, "tasks")) {                    /* 태스크마다 스택이 가장 적게 남았던 양 — 스택 크기를 근거 있게 잡으려고 */
         send_tasks(req);
