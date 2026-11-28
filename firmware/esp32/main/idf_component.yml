@@ -1,7 +1,8 @@
 ## IDF Component Manager Manifest File
 dependencies:
   espressif/led_strip: "^3.0.0"
-  wolfssl/wolfssl: "==5.8.2~1"        # 고정(락 파일과 같음) — 기기 쪽 TLS 1.1 서버. GPLv3, NOTICE 참고
+  espressif/onewire_bus: "==1.1.2"   # 고정 — 난방수 온도계(DS18B20) 1-Wire 버스(RMT), Apache-2.0
+  espressif/ds18b20: "==0.3.1~1"     # 고정 — 0.4.0 은 sensor_hub 를 더 끌어온다, Apache-2.0
   ## Required IDF version
   idf:
     version: ">=5.2"

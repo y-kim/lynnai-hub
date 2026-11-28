@@ -7,7 +7,8 @@
  *   보일러 --TLS1.1(우리 인증서)--> 허브:8883 --TLS1.2/1.3--> 클라우드:8883
  *   보일러 --HTTP GET /key/server--> 허브:80  --HTTP-->        클라우드:80   (접속 정보 XML)
  *
- * 보일러 모듈은 TLS 1.1 만 쓰므로 wolfSSL 을 쓴다(ESP-IDF 의 mbedTLS 3 은 TLS 1.1 이 없다).
+ * 보일러 모듈은 TLS 1.1 만 쓴다(ESP-IDF 의 mbedTLS 3 은 TLS 1.1 이 없다) — TLS 는 hub_tls.c(기기 쪽 BearSSL,
+ * 클라우드 쪽 mbedTLS). 예전엔 둘 다 wolfSSL(GPL-3)이었다.
  * 클라우드 주소·인증서는 지금은 펌웨어에 고정(나중에 포털 설정으로 옮긴다).
  */
 #include <stdio.h>
@@ -26,9 +27,7 @@
 #include "hub_events.h"
 #include "lwip/sockets.h"
 
-#include "wolfssl/wolfcrypt/settings.h"
-#include "wolfssl/ssl.h"
-#include "wolfssl/wolfcrypt/error-crypt.h"
+#include "hub_tls.h"
 #include <time.h>
 #include <stdatomic.h>
 
@@ -67,8 +66,7 @@ extern const uint8_t cloud_ca_end[]   asm("_binary_cloud_ca_crt_end");
 #define MAX_LINKS      3                  /* 보일러 + 각방 모듈 + 재접속 여유 1 */
 #define IDLE_SEC       200                /* 이만큼 아무것도 안 오가면 죽은 연결로 보고 닫음 */
 
-static WOLFSSL_CTX *s_srv_ctx, *s_cli_ctx;
-static SemaphoreHandle_t s_ctx_mx;            /* s_srv_ctx 교체(인증서 바꿈)와 wolfSSL_new 사이 */
+static volatile bool s_srv_ready;             /* 기기용 인증서·키가 hub_tls 에 들어감 */
 static struct {
     char host[64];
     char ips[UP_IPS_MAX][16];                 /* DNS 가 준 주소들. 연결에 실패한 주소는 맨 뒤로 돌린다 */
@@ -80,17 +78,30 @@ static int64_t s_dns_exp;                     /* 지금 주소들을 쓸 수 있
 static char s_dns_from[16];                   /* 그때 물어본 DNS 서버 */
 static atomic_int s_links;
 
-/* TLS 핸드셰이크는 한 번에 한 연결씩. 연결 하나가 핸드셰이크하는 동안 스택만 37KB(link 20KB + up 16KB)에 wolfSSL
+/* TLS 핸드셰이크는 한 번에 한 연결씩. 연결 하나가 핸드셰이크하는 동안 스택만 37KB(link 20KB + up 16KB)에 TLS
  * 세션 둘이 더 든다. 부팅 직후 보일러·각방 모듈이 1~2초 간격으로 같이 붙으면 힙이 바닥나(최저 400~900바이트 실측)
  * 한쪽 TLS 가 -125(메모리)로 실패하고, 그 순간 다른 할당(Wi-Fi·웹·Zigbee)도 위험해진다.
  * 뒤에 온 연결은 앞 연결이 끝나길 최대 HS_WAIT_MS 만 기다린다 — 기기는 TLS 가 4.5초쯤 넘으면 포기하므로(실측)
  * 더 오래 붙잡지 않고, 그때는 예전처럼 같이 진행한다. */
 #define HS_WAIT_MS 2500
 /* 태스크 스택. 예전 20KB/16KB 는 실측(/api/v1/state 의 stk_link_free·stk_up_free)으로 2.2KB/1.7KB 만 쓰였다
- * (wolfSSL 이 큰 수 연산을 힙에서 한다). 3~4배 여유로 줄여 연결당 22KB 를 돌려받는다. */
+ * (TLS 라이브러리가 큰 수 연산을 힙에서 한다). 3~4배 여유로 줄여 연결당 22KB 를 돌려받는다. */
 #define LINK_STACK 8192
-#define UP_STACK   6144
+#define UP_STACK   6144                   /* mbedTLS 핸드셰이크(ECDHE·인증서 검증): 실측 2.6KB 사용(stk_up_free) */
 static SemaphoreHandle_t s_hs_mx;
+/* 같은 기기(IP)의 새 연결이 오면 옛 연결부터 닫는다. 기기가 허브 AP 에서 끊겼다 다시 붙으면 옛 TCP 는 죽은 채로
+ * 남아(유휴 200초가 지나야 닫힘) 옛 연결의 TLS 세션 둘 + 새 연결의 핸드셰이크가 겹친다 — 2026-11-28 실측으로
+ * 이때 남은 힙이 2192·1072 B 까지 내려갔고, 새 핸드셰이크가 -312 로 실패해 기기가 1분 뒤에야 다시 붙었다.
+ * 받는 쪽(listen_task)이 옛 연결에 kick 을 걸고 LT_WAIT_MS 까지 사라지길 기다린 뒤 새 연결을 시작한다.
+ * 연결 루프는 select 틱(300ms)마다 kick 을 본다. 핸드셰이크 중인 옛 연결은 끊지 못한다(그때는 기다리다 그냥 진행). */
+#define LT_MAX     (MAX_LINKS + 1)
+#define LT_WAIT_MS 1000                       /* 기기는 TLS 가 4.5초쯤 넘으면 포기 — HS_WAIT_MS 와 합쳐도 그 안에 */
+static portMUX_TYPE s_lt_mux = portMUX_INITIALIZER_UNLOCKED;
+static struct {
+    uint32_t ip;
+    bool used;
+    volatile bool kick;
+} s_lt[LT_MAX];
 static atomic_int s_hs_busy;                  /* 핸드셰이크 중인 연결 수(가스 요금 조회가 이때를 피한다) */
 static atomic_int s_stk_link, s_stk_up;       /* 태스크 스택이 가장 적게 남았던 바이트(0 = 아직 모름) — 스택 크기 조정용 */
 
@@ -116,6 +127,230 @@ static void hs_end(bool *open, bool *held)
 }
 
 bool hub_proxy_handshaking(void) { return atomic_load(&s_hs_busy) > 0; }
+
+/* ---------------------------------------------------------------- 기기 TLS 기록(진단)
+ * 기기가 보낸 ClientHello 를 엿봐(MSG_PEEK — TLS 가 읽을 바이트는 그대로 둔다) 제안한 판·암호 방식·확장을 적어 두고,
+ * 허브가 고른 판·암호 방식과 걸린 시간을 붙인다. 기기(IP 끝자리)마다 마지막 한 번. GET /api/v1/bootlog?part=tls.
+ * TLS 라이브러리를 바꿀 때(2026-11-28 wolfSSL → BearSSL) 기기가 실제로 무엇을 쓰는지 보려고. */
+#define TLS_SEEN_N  4
+#define TLS_SUITES  40
+#define TLS_EXTS    20
+#define TLS_GROUPS  12
+typedef struct {
+    uint8_t dev;                              /* IP 끝자리, 0 = 빈 칸 */
+    uint8_t nsuite, next, ngrp, ncomp, sidlen;
+    uint16_t rec_ver, hello_ver;
+    uint16_t suites[TLS_SUITES], exts[TLS_EXTS], grps[TLS_GROUPS];
+    uint16_t peek;                            /* 엿본 바이트 수(0 = 못 봄) */
+    int32_t result;                           /* >0 핸드셰이크 ms, <0 TLS 오류(hub_tls_handshake 값) */
+    char ver[12], cipher[40];
+    uint32_t up_s, count;
+} tls_seen_t;
+static tls_seen_t s_tls[TLS_SEEN_N];
+static portMUX_TYPE s_tls_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static tls_seen_t *tls_slot(uint8_t dev)
+{
+    tls_seen_t *free_t = NULL, *old = &s_tls[0];
+    for (int i = 0; i < TLS_SEEN_N; i++) {
+        if (s_tls[i].dev == dev) {
+            return &s_tls[i];
+        }
+        if (!s_tls[i].dev && !free_t) {
+            free_t = &s_tls[i];
+        }
+        if (s_tls[i].up_s < old->up_s) {
+            old = &s_tls[i];
+        }
+    }
+    return free_t ? free_t : old;
+}
+
+static uint16_t be16(const uint8_t *p) { return (uint16_t)(p[0] << 8 | p[1]); }
+
+/* ClientHello 를 엿봐 t 에 채운다. 기다림은 짧게(기기 TLS 시간 예산을 쓰지 않게): 최대 약 1초 */
+static void tls_peek_hello(int fd, uint8_t *b, int cap, tls_seen_t *t)
+{
+    int n = 0;
+    for (int i = 0; i < 20; i++) {
+        n = recv(fd, b, cap, MSG_PEEK | MSG_DONTWAIT);
+        if (n >= 5 && n >= 5 + be16(b + 3)) {
+            break;                            /* 레코드 한 개가 다 왔다 */
+        }
+        if (n >= cap) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    if (n < 0) {
+        n = 0;
+    }
+    t->peek = (uint16_t)n;
+    if (n < 5 + 4 + 2 + 32 + 1 || b[0] != 0x16 || b[5] != 0x01) {
+        return;                               /* 핸드셰이크·ClientHello 가 아님 */
+    }
+    int end = 5 + be16(b + 3);
+    if (end > n) {
+        end = n;                              /* 잘린 만큼만 읽는다 */
+    }
+    t->rec_ver = be16(b + 1);
+    int p = 9;
+    t->hello_ver = be16(b + p);
+    p += 2 + 32;
+    t->sidlen = b[p];
+    p += 1 + b[p];
+    if (p + 2 > end) {
+        return;
+    }
+    int cl = be16(b + p);
+    p += 2;
+    for (int i = 0; i + 1 < cl && p + i + 1 < end; i += 2) {
+        if (t->nsuite < TLS_SUITES) {
+            t->suites[t->nsuite++] = be16(b + p + i);
+        }
+    }
+    p += cl;
+    if (p >= end) {
+        return;
+    }
+    t->ncomp = b[p];
+    p += 1 + b[p];
+    if (p + 2 > end) {
+        return;
+    }
+    int el = be16(b + p), ee;
+    p += 2;
+    ee = p + el < end ? p + el : end;
+    while (p + 4 <= ee) {
+        uint16_t ty = be16(b + p), len = be16(b + p + 2);
+        if (t->next < TLS_EXTS) {
+            t->exts[t->next++] = ty;
+        }
+        if (ty == 10 && p + 6 <= ee) {        /* supported_groups (elliptic_curves) */
+            int gl = be16(b + p + 4);
+            for (int i = 0; i + 1 < gl && p + 6 + i + 1 < ee && t->ngrp < TLS_GROUPS; i += 2) {
+                t->grps[t->ngrp++] = be16(b + p + 6 + i);
+            }
+        }
+        p += 4 + len;
+    }
+}
+
+static void tls_note(int fd, uint8_t dev, uint8_t *buf, int cap)
+{
+    tls_seen_t t = { .dev = dev };
+    tls_peek_hello(fd, buf, cap, &t);
+    taskENTER_CRITICAL(&s_tls_mux);
+    tls_seen_t *slot = tls_slot(dev);
+    uint32_t count = slot->dev == dev ? slot->count : 0;
+    *slot = t;
+    slot->count = count + 1;
+    slot->up_s = (uint32_t)(esp_timer_get_time() / 1000000);
+    taskEXIT_CRITICAL(&s_tls_mux);
+}
+
+static void tls_result(uint8_t dev, int32_t result, const char *ver, const char *cipher)
+{
+    taskENTER_CRITICAL(&s_tls_mux);
+    for (int i = 0; i < TLS_SEEN_N; i++) {
+        if (s_tls[i].dev == dev) {
+            s_tls[i].result = result;
+            snprintf(s_tls[i].ver, sizeof(s_tls[i].ver), "%s", ver ? ver : "");
+            snprintf(s_tls[i].cipher, sizeof(s_tls[i].cipher), "%s", cipher ? cipher : "");
+            break;
+        }
+    }
+    taskEXIT_CRITICAL(&s_tls_mux);
+}
+
+void hub_proxy_tls_text(httpd_req_t *req)
+{
+    tls_seen_t c[TLS_SEEN_N];
+    taskENTER_CRITICAL(&s_tls_mux);
+    memcpy(c, s_tls, sizeof(c));
+    taskEXIT_CRITICAL(&s_tls_mux);
+    char line[200];
+    httpd_resp_sendstr_chunk(req, "== device TLS (last ClientHello per device) ==\n");
+    for (int i = 0; i < TLS_SEEN_N; i++) {
+        tls_seen_t *t = &c[i];
+        if (!t->dev) {
+            continue;
+        }
+        snprintf(line, sizeof(line), "dev .%u  count=%lu  at up_s=%lu  peek=%uB  record=0x%04x  hello=0x%04x  sid=%u  comp=%u\n",
+                 t->dev, (unsigned long)t->count, (unsigned long)t->up_s, t->peek, t->rec_ver, t->hello_ver, t->sidlen, t->ncomp);
+        httpd_resp_sendstr_chunk(req, line);
+        snprintf(line, sizeof(line), "  chosen: %s %s  result=%ld%s\n", t->ver[0] ? t->ver : "-", t->cipher[0] ? t->cipher : "-",
+                 (long)t->result, t->result > 0 ? "ms" : t->result < 0 ? " (TLS error)" : "");
+        httpd_resp_sendstr_chunk(req, line);
+        int k = snprintf(line, sizeof(line), "  suites(%u):", t->nsuite);
+        for (int j = 0; j < t->nsuite; j++) {
+            if (k > (int)sizeof(line) - 8) {
+                httpd_resp_sendstr_chunk(req, line);
+                k = snprintf(line, sizeof(line), "\n   ");
+            }
+            k += snprintf(line + k, sizeof(line) - (size_t)k, " %04x", t->suites[j]);
+        }
+        snprintf(line + k, sizeof(line) - (size_t)k, "\n");
+        httpd_resp_sendstr_chunk(req, line);
+        k = snprintf(line, sizeof(line), "  exts(%u):", t->next);
+        for (int j = 0; j < t->next; j++) {
+            k += snprintf(line + k, sizeof(line) - (size_t)k, " %u", t->exts[j]);
+        }
+        k += snprintf(line + k, sizeof(line) - (size_t)k, "\n  groups(%u):", t->ngrp);
+        for (int j = 0; j < t->ngrp && k < (int)sizeof(line) - 8; j++) {
+            k += snprintf(line + k, sizeof(line) - (size_t)k, " %04x", t->grps[j]);
+        }
+        snprintf(line + k, sizeof(line) - (size_t)k, "\n");
+        httpd_resp_sendstr_chunk(req, line);
+    }
+}
+
+static int lt_add(uint32_t ip)
+{
+    int i, got = -1;
+    taskENTER_CRITICAL(&s_lt_mux);
+    for (i = 0; i < LT_MAX; i++) {
+        if (!s_lt[i].used) {
+            s_lt[i].used = true;
+            s_lt[i].ip = ip;
+            s_lt[i].kick = false;
+            got = i;
+            break;
+        }
+    }
+    taskEXIT_CRITICAL(&s_lt_mux);
+    return got;
+}
+
+static void lt_del(int i)
+{
+    if (i < 0) {
+        return;
+    }
+    taskENTER_CRITICAL(&s_lt_mux);
+    s_lt[i].used = false;
+    s_lt[i].kick = false;
+    taskEXIT_CRITICAL(&s_lt_mux);
+}
+
+static bool lt_kicked(int i) { return i >= 0 && s_lt[i].kick; }
+
+/* ip 의 연결 수. kick=true 면 그 연결들에 닫으라고 표시한다 */
+static int lt_ip(uint32_t ip, bool kick)
+{
+    int n = 0;
+    taskENTER_CRITICAL(&s_lt_mux);
+    for (int i = 0; i < LT_MAX; i++) {
+        if (s_lt[i].used && s_lt[i].ip == ip) {
+            if (kick) {
+                s_lt[i].kick = true;
+            }
+            n++;
+        }
+    }
+    taskEXIT_CRITICAL(&s_lt_mux);
+    return n;
+}
 
 void hub_proxy_stack_free(int *link, int *up)
 {
@@ -426,34 +661,17 @@ static void mode_load(void)
     s_mode = m == HUB_MODE_STANDALONE ? HUB_MODE_STANDALONE : HUB_MODE_PROXY;
 }
 
-/* 기기 쪽 TLS 서버 컨텍스트: 인증서+개인키 PEM 하나로. 실패하면 NULL */
-static WOLFSSL_CTX *make_srv_ctx(const uint8_t *pem, long len)
-{
-    WOLFSSL_CTX *c = wolfSSL_CTX_new(wolfSSLv23_server_method());
-    if (!c) {
-        return NULL;
-    }
-    if (wolfSSL_CTX_SetMinVersion(c, WOLFSSL_TLSV1_1) != WOLFSSL_SUCCESS ||   /* 보일러 모듈은 TLS 1.1 */
-        wolfSSL_CTX_use_certificate_buffer(c, pem, len, WOLFSSL_FILETYPE_PEM) != WOLFSSL_SUCCESS ||
-        wolfSSL_CTX_use_PrivateKey_buffer(c, pem, len, WOLFSSL_FILETYPE_PEM) != WOLFSSL_SUCCESS) {
-        wolfSSL_CTX_free(c);
-        return NULL;
-    }
-    wolfSSL_CTX_set_cipher_list(c, "ALL");
-    return c;
-}
-
-/* 허브가 만들어 저장해 둔 인증서. 없거나 못 읽으면 NULL(→ listen_task 가 먼저 만든다) */
-static WOLFSSL_CTX *load_srv_ctx(void)
+/* 허브가 만들어 저장해 둔 인증서를 hub_tls 에 넣는다. 없거나 못 읽으면 false(→ listen_task 가 먼저 만든다) */
+static bool load_srv_key(void)
 {
     nvs_handle_t h;
-    WOLFSSL_CTX *c = NULL;
+    bool ok = false;
     uint8_t *pem = malloc(PEM_MAX);
     size_t n = PEM_MAX;
     if (pem && nvs_open("proxy", NVS_READWRITE, &h) == ESP_OK) {
         if (hs_get_blob(h, "proxy", "pem", pem, &n) == ESP_OK && n > 0) {
-            c = make_srv_ctx(pem, (long)n);
-            if (c) {
+            ok = hub_tls_srv_set_pem(pem, n);
+            if (ok) {
                 s_pem_len = n;
                 ESP_LOGI(TAG, "기기용 인증서: 허브 자체 인증서 (%u바이트)", (unsigned)n);
             } else {
@@ -462,8 +680,11 @@ static WOLFSSL_CTX *load_srv_ctx(void)
         }
         nvs_close(h);
     }
+    if (pem) {
+        memset(pem, 0, PEM_MAX);                     /* 개인키 사본 */
+    }
     free(pem);
-    return c;
+    return ok;
 }
 
 /* ---------------------------------------------------------------- 허브 자체 인증서
@@ -517,27 +738,21 @@ static void certgen_task(void *arg)
             r = mbedtls_pk_write_key_pem(&key, (uint8_t *)pem + cl, PEM_MAX - cl);
         }
     }
-    WOLFSSL_CTX *c = NULL;
+    bool ok = false;
     size_t pl = 0;
     if (!r) {
         pl = strlen(pem);
-        c = make_srv_ctx((const uint8_t *)pem, (long)pl);   /* 만든 것을 실제로 읽혀 본 뒤에만 저장·교체 */
+        ok = hub_tls_srv_set_pem((const uint8_t *)pem, pl);   /* 읽혀 본 뒤에만 저장(새 연결부터 이 키, 연결 중인 세션은 옛 키) */
     }
-    if (c) {
+    if (ok) {
         nvs_handle_t h;
         if (nvs_open("proxy", NVS_READWRITE, &h) == ESP_OK) {
             hs_set_blob(h, "pem", pem, pl);
             nvs_commit(h);
             nvs_close(h);
         }
-        xSemaphoreTake(s_ctx_mx, portMAX_DELAY);
-        WOLFSSL_CTX *old = s_srv_ctx;
-        s_srv_ctx = c;                               /* 새 연결부터(연결 중인 세션은 옛 것을 잡고 있다가 끝남) */
         s_pem_len = pl;
-        xSemaphoreGive(s_ctx_mx);
-        if (old) {
-            wolfSSL_CTX_free(old);
-        }
+        s_srv_ready = true;
         ESP_LOGW(TAG, "허브 자체 인증서 만듦 (RSA-2048, %u바이트, %lld초)", (unsigned)pl,
                  (long long)((esp_timer_get_time() - t0) / 1000000));
     } else {
@@ -547,17 +762,12 @@ static void certgen_task(void *arg)
     mbedtls_pk_free(&key);
     mbedtls_ctr_drbg_free(&rng);
     mbedtls_entropy_free(&ent);
+    if (pem) {
+        memset(pem, 0, PEM_MAX);
+    }
     free(pem);
     xSemaphoreGive((SemaphoreHandle_t)arg);
     vTaskDelete(NULL);
-}
-
-static WOLFSSL *new_srv_ssl(void)
-{
-    xSemaphoreTake(s_ctx_mx, portMAX_DELAY);
-    WOLFSSL *ssl = s_srv_ctx ? wolfSSL_new(s_srv_ctx) : NULL;
-    xSemaphoreGive(s_ctx_mx);
-    return ssl;
 }
 
 /* '현재 상태' 한 줄 = 지금 실제로 어떻게 돌고 있나(스마트홈에 보내는 상태 글과 같은 말). 아래 선택(프록시/단독)은
@@ -823,12 +1033,12 @@ static const char *mqtt_name(uint8_t b0)
 
 /* 한쪽에서 읽어 다른 쪽으로 쓴다. 음수면 연결 종료, 0 = 아직 넘길 데이터 없음(끊지 않는다).
  * 0 인 경우: 앱 데이터가 없는 TLS 기록(세션 티켓·키 갱신)만 왔거나, 기록이 반만 오고 RELAY_READ_SEC 가 지남 —
- * 읽은 조각은 wolfSSL 이 갖고 있다가 나머지가 오면 잇는다. 지나가는 바이트는 hub_rinnai 가 엿본다(상태·패킷 경계). */
-static int pump(WOLFSSL *from, WOLFSSL *to, const char *arrow, char *buf, int cap, hub_link_tap_t *tap, bool down)
+ * 읽은 조각은 TLS 쪽(hub_tls)이 갖고 있다가 나머지가 오면 잇는다. 지나가는 바이트는 hub_rinnai 가 엿본다(상태·패킷 경계). */
+static int pump(hub_tls_t *from, hub_tls_t *to, const char *arrow, char *buf, int cap, hub_link_tap_t *tap, bool down)
 {
-    int n = wolfSSL_read(from, buf, cap);
+    int n = hub_tls_read(from, buf, cap);
     if (n <= 0) {
-        return wolfSSL_get_error(from, n) == WOLFSSL_ERROR_WANT_READ ? 0 : -1;
+        return n;                                   /* 0 = 아직 없음, 음수 = 끊김 */
     }
     if ((buf[0] >> 4) != 12 && (buf[0] >> 4) != 13) {          /* 핑은 로그 생략 */
         ESP_LOGI(TAG, "%s %s %d바이트", arrow, mqtt_name((uint8_t)buf[0]), n);
@@ -838,13 +1048,13 @@ static int pump(WOLFSSL *from, WOLFSSL *to, const char *arrow, char *buf, int ca
     } else {
         hub_rinnai_tap_up(tap, (const uint8_t *)buf, n);
     }
-    return wolfSSL_write(to, buf, n) == n ? n : -1;
+    return hub_tls_write(to, buf, n) == n ? n : -1;
 }
 
 /* ---------------------------------------------------------------- 단독 모드: 허브가 MQTT 상대 */
 
 /* 기기 → 허브 패킷 하나에 답한다. 0 = 계속, -1 = 닫기 */
-static int broker_reply(WOLFSSL *down, uint8_t b0, const uint8_t *p, int len)
+static int broker_reply(hub_tls_t *down, uint8_t b0, const uint8_t *p, int len)
 {
     uint8_t r[2 + 2 + 16];
     int n = 0;
@@ -913,12 +1123,12 @@ static int broker_reply(WOLFSSL *down, uint8_t b0, const uint8_t *p, int len)
     default:                                        /* PUBACK 등(우리 명령에 대한 답): 받기만 */
         break;
     }
-    return n && wolfSSL_write(down, r, n) != n ? -1 : 0;
+    return n && hub_tls_write(down, r, n) != n ? -1 : 0;
 }
 
 /* 단독 모드 연결 유지: 기기 바이트를 엿보고(hub_rinnai) 패킷마다 답하며, SmartThings 명령은 바로 써 넣는다.
- * 돌려주는 값 = closer(1 기기가 닫음, 3 유휴, 4 모드 바뀜, 0 오류) */
-static int broker_loop(WOLFSSL *down, int fd, char *buf, hub_link_tap_t *tap, uint32_t gen)
+ * 돌려주는 값 = closer(1 기기가 닫음, 3 유휴, 4 모드 바뀜, 6 같은 기기가 다시 붙음, 0 오류) */
+static int broker_loop(hub_tls_t *down, int fd, char *buf, hub_link_tap_t *tap, uint32_t gen, int lt)
 {
     uint8_t *acc = malloc(2048);
     int an = 0, closer = 0;
@@ -931,15 +1141,19 @@ static int broker_loop(WOLFSSL *down, int fd, char *buf, hub_link_tap_t *tap, ui
             closer = 4;
             break;
         }
+        if (lt_kicked(lt)) {
+            closer = 6;
+            break;
+        }
         int cn;
         while ((cn = hub_rinnai_take_cmd(tap, (uint8_t *)buf, 2048)) > 0) {
-            if (wolfSSL_write(down, buf, cn) != cn) {
+            if (hub_tls_write(down, buf, cn) != cn) {
                 closer = 1;
                 goto out;
             }
             ESP_LOGI(TAG, "기기로 보냄 %d바이트 (단독: 상태 요청·시간·SmartThings 명령)", cn);
         }
-        if (!wolfSSL_pending(down)) {
+        if (!hub_tls_pending(down)) {
             fd_set rd;
             FD_ZERO(&rd);
             FD_SET(fd, &rd);
@@ -956,9 +1170,9 @@ static int broker_loop(WOLFSSL *down, int fd, char *buf, hub_link_tap_t *tap, ui
                 continue;
             }
         }
-        int n = wolfSSL_read(down, acc + an, 2048 - an);
+        int n = hub_tls_read(down, acc + an, 2048 - an);
         if (n <= 0) {
-            if (wolfSSL_get_error(down, n) == WOLFSSL_ERROR_WANT_READ) {
+            if (n == 0) {
                 continue;                            /* 기록이 반만 왔거나 앱 데이터 없는 기록 — 끊지 않고 다음 바퀴(유휴 감시는 그대로) */
             }
             closer = 1;
@@ -1016,7 +1230,7 @@ out:
  * CONNACK 을 못 받고 끊는다(실측: CONNECT 0.1초 뒤 Wi-Fi 해제). */
 typedef struct {
     int fd;
-    WOLFSSL *ssl;
+    hub_tls_t *ssl;
     bool ok;
     bool quiet;                 /* 폴백 중 서버 확인용: 이벤트·경고를 남기지 않는다 */
     uint8_t why;                /* 실패한 까닭(FB_WHY_WIFI/CONNECT/TLS) */
@@ -1049,7 +1263,7 @@ static int probe_cloud(uint8_t *why)
             r = j->ok ? 1 : 0;
             *why = j->why;
             if (j->ssl) {
-                wolfSSL_free(j->ssl);
+                hub_tls_free(j->ssl);
             }
             if (j->fd >= 0) {
                 close(j->fd);
@@ -1186,7 +1400,7 @@ static void up_task(void *arg)
     up_job_t *j = arg;
     bool sta = sta_ready(j->quiet ? 1 : 15), no_addr = false;
     j->fd = s_test_block == 1 || !sta ? -1 : up_connect(MQTT_PORT, j->quiet ? 5 : 10, &no_addr);
-    j->ssl = j->fd >= 0 ? wolfSSL_new(s_cli_ctx) : NULL;
+    j->ssl = j->fd >= 0 ? hub_tls_cloud_new(j->fd) : NULL;
     if (!j->ssl) {
         j->why = !sta ? FB_WHY_WIFI : no_addr ? FB_WHY_DNS : FB_WHY_CONNECT;
         if (!j->quiet) {
@@ -1195,23 +1409,21 @@ static void up_task(void *arg)
             hub_event(EV_LINK_CLOUD_TLS, NULL, j->dev, -2);
         }
     } else {
-        wolfSSL_set_fd(j->ssl, j->fd);
-        wolfSSL_check_domain_name(j->ssl, CLOUD_CN);   /* 체인(사설 CA)에 더해 서버 이름까지 고정 */
-#ifdef HAVE_SNI
-        wolfSSL_UseSNI(j->ssl, WOLFSSL_SNI_HOST_NAME, s_up.host, strlen(s_up.host));
-#endif
+        /* 체인(사설 CA)에 더해 서버 이름(CLOUD_CN)까지 고정, SNI = 접속 이름 — hub_tls_cli_init 에서 정함 */
         int64_t t0 = esp_log_timestamp();
-        if (wolfSSL_connect(j->ssl) == WOLFSSL_SUCCESS) {
+        int hr = hub_tls_handshake(j->ssl);
+        if (hr == 0) {
             j->ok = true;
             if (!j->quiet) {
-                ESP_LOGI(TAG, "클라우드 쪽 TLS 성공 (%lld ms)", (long long)(esp_log_timestamp() - t0));
+                ESP_LOGI(TAG, "클라우드 쪽 TLS 성공: %s / %s (%lld ms)", hub_tls_version(j->ssl), hub_tls_cipher(j->ssl),
+                         (long long)(esp_log_timestamp() - t0));
                 hub_event(EV_LINK_CLOUD_TLS, NULL, j->dev, (int32_t)(esp_log_timestamp() - t0));
             }
         } else {
             j->why = FB_WHY_TLS;
-            ESP_LOGW(TAG, "클라우드 쪽 TLS 실패: err %d", wolfSSL_get_error(j->ssl, -1));
+            ESP_LOGW(TAG, "클라우드 쪽 TLS 실패: %s0x%04x", hr < 0 ? "-" : "", (unsigned)(hr < 0 ? -hr : hr));
             if (!j->quiet) {
-                hub_event(EV_LINK_CLOUD_TLS, NULL, j->dev, wolfSSL_get_error(j->ssl, -1) < 0 ? wolfSSL_get_error(j->ssl, -1) : -1);
+                hub_event(EV_LINK_CLOUD_TLS, NULL, j->dev, hr < 0 ? hr : -1);
             }
         }
     }
@@ -1223,7 +1435,7 @@ static void up_task(void *arg)
 static void link_task(void *arg)
 {
     int down_fd = (int)(intptr_t)arg, up_fd = -1;
-    WOLFSSL *down = NULL, *up = NULL;
+    hub_tls_t *down = NULL, *up = NULL;
     char *buf = malloc(2048);
     up_job_t *job = calloc(1, sizeof(*job));
     bool up_waited = false, accepted = false;       /* accepted = 서버가 이 기기의 로그인을 받아 줌 */
@@ -1231,6 +1443,7 @@ static void link_task(void *arg)
     uint8_t up_why = 0, up_rc = 0;
     int pn;
     int dev = peer_octet(down_fd), closer = 0;
+    int lt = lt_add(peer_ip(down_fd));              /* 같은 기기의 다음 연결이 이 연결을 닫을 수 있게 */
     int64_t t_up = 0;
     hub_link_tap_t *tap = NULL;
     uint32_t gen = s_mode_gen;
@@ -1260,25 +1473,29 @@ static void link_task(void *arg)
 
     struct timeval tv = { .tv_sec = 30 };
     setsockopt(down_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    down = new_srv_ssl();
-    if (!buf || !down) {
+    down = buf ? hub_tls_dev_new(down_fd) : NULL;
+    if (!down) {
         ESP_LOGE(TAG, "메모리 부족으로 세션 생성 실패");
         goto done;
     }
-    wolfSSL_set_fd(down, down_fd);
+    tls_note(down_fd, (uint8_t)dev, (uint8_t *)buf, 2048);   /* 기기가 제안한 판·암호 방식(진단) */
     int64_t t0 = esp_log_timestamp();
-    if (wolfSSL_accept(down) != WOLFSSL_SUCCESS) {
-        ESP_LOGW(TAG, "보일러 쪽 TLS 실패: err %d", wolfSSL_get_error(down, -1));
-        hub_event(EV_LINK_DEV_TLS, NULL, dev, wolfSSL_get_error(down, -1) < 0 ? wolfSSL_get_error(down, -1) : -1);
+    int hr = hub_tls_handshake(down);
+    if (hr != 0) {
+        ESP_LOGW(TAG, "보일러 쪽 TLS 실패: %d", hr);
+        hub_event(EV_LINK_DEV_TLS, NULL, dev, hr);
+        tls_result((uint8_t)dev, hr, NULL, NULL);
         goto done;
     }
-    ESP_LOGI(TAG, "보일러 쪽 TLS 성공: %s / %s (%lld ms)", wolfSSL_get_version(down), wolfSSL_get_cipher(down),
+    ESP_LOGI(TAG, "보일러 쪽 TLS 성공: %s / %s (%lld ms)", hub_tls_version(down), hub_tls_cipher(down),
              (long long)(esp_log_timestamp() - t0));
     hub_event(EV_LINK_DEV_TLS, NULL, dev, (int32_t)(esp_log_timestamp() - t0));
+    tls_result((uint8_t)dev, (int32_t)(esp_log_timestamp() - t0) > 0 ? (int32_t)(esp_log_timestamp() - t0) : 1,
+               hub_tls_version(down), hub_tls_cipher(down));
 
     if (standalone) {
 local:
-        ESP_LOGI(TAG, "연결됨: 보일러(%s) <-> 허브(%s)", wolfSSL_get_version(down), s_fb_active ? "폴백" : "단독 모드");
+        ESP_LOGI(TAG, "연결됨: 보일러(%s) <-> 허브(%s)", hub_tls_version(down), s_fb_active ? "폴백" : "단독 모드");
         hub_event(EV_LINK_UP, NULL, dev, 1);         /* b=1: 단독 */
         t_up = esp_timer_get_time();
         tv.tv_sec = RELAY_READ_SEC;
@@ -1286,7 +1503,7 @@ local:
         note_stack(&s_stk_link);
         hs_end(&hs_open, &hs_held);
         tap = hub_rinnai_link_open(peer_ip(down_fd));
-        closer = broker_loop(down, down_fd, buf, tap, gen);
+        closer = broker_loop(down, down_fd, buf, tap, gen, lt);
         goto out;
     }
 
@@ -1303,7 +1520,7 @@ local:
             goto done;
         }
         if (up) {                                    /* 실패한 클라우드 쪽 세션은 지금 치운다(직접 받는 동안 메모리를 잡고 있지 않게) */
-            wolfSSL_free(up);
+            hub_tls_free(up);
             up = NULL;
         }
         if (up_fd >= 0) {
@@ -1315,7 +1532,7 @@ local:
     }
     /* 여기서는 아직 '성공'이 아니다: 서버가 기기의 로그인(CONNECT)을 받아 줘야(CONNACK 코드 0) 실패 횟수를 지운다.
      * 보안 연결까지는 되는데 로그인을 거절하거나 답이 없거나 바로 끊는 서버도 '닿지 않는 것'으로 센다. */
-    ESP_LOGI(TAG, "연결됨: 보일러(%s) <-> 클라우드(%s)", wolfSSL_get_version(down), wolfSSL_get_version(up));
+    ESP_LOGI(TAG, "연결됨: 보일러(%s) <-> 클라우드(%s)", hub_tls_version(down), hub_tls_version(up));
     hub_event(EV_LINK_UP, NULL, dev, 0);
     t_up = esp_timer_get_time();
 
@@ -1329,6 +1546,10 @@ local:
             closer = 4;
             break;
         }
+        if (lt_kicked(lt)) {                         /* 같은 기기가 새로 붙음: 이 연결은 버려진 것 */
+            closer = 6;
+            break;
+        }
         if (t_login && !accepted && esp_timer_get_time() - t_login > (int64_t)ACCEPT_WAIT_S * 1000000) {
             ESP_LOGW(TAG, "서버가 로그인에 %d초째 답이 없음 — 닫음", ACCEPT_WAIT_S);
             up_why = FB_WHY_NOREPLY;
@@ -1338,13 +1559,13 @@ local:
         /* SmartThings 명령: 클라우드→기기 패킷 사이에만 끼워 넣는다 */
         int cn;
         while ((cn = hub_rinnai_take_cmd(tap, (uint8_t *)buf, 2048)) > 0) {
-            if (wolfSSL_write(down, buf, cn) != cn) {
+            if (hub_tls_write(down, buf, cn) != cn) {
                 closer = 1;
                 goto out;
             }
             ESP_LOGI(TAG, "기기로 보냄 %d바이트 (상태 요청·SmartThings 명령)", cn);
         }
-        if (!wolfSSL_pending(down) && !wolfSSL_pending(up)) {
+        if (!hub_tls_pending(down) && !hub_tls_pending(up)) {
             fd_set rd;
             FD_ZERO(&rd);
             FD_SET(down_fd, &rd);
@@ -1393,7 +1614,7 @@ local:
         } else {
             last_io = esp_timer_get_time();
             pn = 0;
-            if (wolfSSL_pending(down) && (pn = pump(down, up, "보일러→클라우드", buf, 2048, tap, true)) < 0) {
+            if (hub_tls_pending(down) && (pn = pump(down, up, "보일러→클라우드", buf, 2048, tap, true)) < 0) {
                 closer = 1;
                 break;
             }
@@ -1401,7 +1622,7 @@ local:
                 t_login = esp_timer_get_time();
             }
             pn = 0;
-            if (wolfSSL_pending(up) && (pn = pump(up, down, "클라우드→보일러", buf, 2048, tap, false)) < 0) {
+            if (hub_tls_pending(up) && (pn = pump(up, down, "클라우드→보일러", buf, 2048, tap, false)) < 0) {
                 closer = 2;
                 break;
             }
@@ -1426,10 +1647,11 @@ out:
         regen_wait();
     }
     ESP_LOGI(TAG, "연결 종료 (%s)", closer == 1 ? "기기가 닫음" : closer == 2 ? "클라우드가 닫음" : closer == 3 ? "유휴"
-                                   : closer == 4 ? "동작 모드 바뀜" : closer == 5 ? "서버가 로그인을 받아 주지 않음" : "오류");
+                                   : closer == 4 ? "동작 모드 바뀜" : closer == 5 ? "서버가 로그인을 받아 주지 않음"
+                                   : closer == 6 ? "같은 기기가 다시 붙음" : "오류");
     if (accepted) {
         atomic_fetch_sub(&s_up_ok_links, 1);
-    } else if (closer != 4) {
+    } else if (closer != 4 && closer != 6) {
         /* 로그인을 받아 주기 전에 끝났다. 서버가 끊었으면 그대로 실패, 기기가 먼저 포기했으면 로그인을 보내고
          * 3초 넘게 기다린 경우만 '답이 없음'으로 센다(기기 쪽 Wi-Fi 가 잠깐 끊긴 것까지 서버 탓으로 세지 않게). */
         if (!up_why && closer == 2) {
@@ -1459,12 +1681,8 @@ done:
     }
     note_stack(&s_stk_link);
     hs_end(&hs_open, &hs_held);                     /* 실패로 빠져나온 경우(클라우드 작업까지 끝난 뒤) */
-    if (up) {
-        wolfSSL_free(up);
-    }
-    if (down) {
-        wolfSSL_free(down);
-    }
+    hub_tls_free(up);
+    hub_tls_free(down);
     if (up_fd >= 0) {
         close(up_fd);
     }
@@ -1474,30 +1692,17 @@ done:
         uint8_t who[6] = { (uint8_t)closer };
         hub_event(EV_LINK_CLOSE, who, dev, t_up ? (int32_t)((esp_timer_get_time() - t_up) / 1000) : 0);
     }
+    lt_del(lt);
     atomic_fetch_sub(&s_links, 1);
     vTaskDelete(NULL);
 }
 
 /* 클라우드 인증서 검증 콜백: 서명·체인 실패는 그대로 거절. 날짜 오류는 허브 시계가 아직 안 맞았을 때(SNTP 전,
  * 2024년 이전으로 보일 때)만 넘긴다 — 부팅 직후 첫 연결이 시계 때문에 실패하지 않게. */
-static int cloud_verify_cb(int ok, WOLFSSL_X509_STORE_CTX *st)
-{
-    if (ok) {
-        return 1;
-    }
-    int err = st ? st->error : 0;
-    if ((err == ASN_BEFORE_DATE_E || err == ASN_AFTER_DATE_E) && time(NULL) < 1704067200) {   /* 2024-01-01 */
-        return 1;
-    }
-    ESP_LOGW(TAG, "클라우드 인증서 검증 실패(%d) — 연결 안 함", err);
-    return 0;
-}
-
 static void listen_task(void *arg)
 {
-    wolfSSL_Init();
-    s_srv_ctx = load_srv_ctx();
-    while (!s_srv_ctx) {                             /* 첫 부팅·초기화 뒤: 기기를 받기 전에 인증서부터 */
+    s_srv_ready = load_srv_key();
+    while (!s_srv_ready) {                           /* 첫 부팅·초기화 뒤: 기기를 받기 전에 인증서부터 */
         ESP_LOGW(TAG, "기기용 인증서 없음 — 지금 만든다(몇 초, 그동안 기기 접속은 실패 후 재시도)");
         SemaphoreHandle_t done = xSemaphoreCreateBinary();
         if (done && xTaskCreate(certgen_task, "certgen", 8192, done, 4, NULL) == pdPASS) {
@@ -1506,30 +1711,16 @@ static void listen_task(void *arg)
         if (done) {
             vSemaphoreDelete(done);
         }
-        if (!s_srv_ctx) {
+        if (!s_srv_ready) {
             vTaskDelay(pdMS_TO_TICKS(30000));        /* 실패(메모리 부족 등): 잠시 뒤 다시 */
         }
     }
-    s_cli_ctx = wolfSSL_CTX_new(wolfSSLv23_client_method());
-    if (s_cli_ctx && wolfSSL_CTX_SetMinVersion(s_cli_ctx, WOLFSSL_TLSV1_2) != WOLFSSL_SUCCESS) {   /* 클라우드는 TLS 1.3 */
-        ESP_LOGW(TAG, "클라우드 쪽 TLS 최소 버전(1.2) 설정 실패");
-    }
-    if (!s_srv_ctx || !s_cli_ctx) {
-        ESP_LOGE(TAG, "TLS 준비 실패");
-        vTaskDelete(NULL);
-        return;
-    }
-    /* 부팅 직후엔 시계가 1970년이라 CA 를 '아직 유효 전'으로 거절한다(-150) → 읽을 때는 날짜 오류 허용.
-     * 접속할 때의 날짜는 cloud_verify_cb 가 시계 상태를 보고 판단. 길이 -1 = EMBED_TXTFILES 가 붙인 끝 NUL 제외 */
-    int car = wolfSSL_CTX_load_verify_buffer_ex(s_cli_ctx, cloud_ca_start, cloud_ca_end - cloud_ca_start - 1,
-                                                WOLFSSL_FILETYPE_PEM, 0, WOLFSSL_LOAD_FLAG_DATE_ERR_OKAY);
-    if (car == WOLFSSL_SUCCESS) {
+    /* 클라우드 쪽: 사설 CA 로 고정, 인증서 이름 = CLOUD_CN, SNI = 접속 이름. 부팅 직후 시계가 1970년인 동안의 날짜 오류는
+     * hub_tls 가 넘긴다. CA 를 못 읽으면 검증을 끄지 않고 클라우드 연결이 모두 실패하게 둔다(프록시 중단, 단독은 영향 없음) */
+    if (hub_tls_cli_init(cloud_ca_start, (size_t)(cloud_ca_end - cloud_ca_start), CLOUD_CN, s_up.host)) {
         ESP_LOGI(TAG, "클라우드 CA 고정(ckstack) — 클라우드 인증서를 검증함");
-        wolfSSL_CTX_set_verify(s_cli_ctx, WOLFSSL_VERIFY_PEER, cloud_verify_cb);   /* 사설 CA 로 고정 */
     } else {
-        /* 검증을 끄고 붙지 않는다: 검증 대상(CA)이 없으면 모든 클라우드 연결이 실패하게 둔다(프록시 중단, 단독은 영향 없음) */
-        ESP_LOGE(TAG, "클라우드 CA 읽기 실패(%d) — 클라우드에 붙지 않음(펌웨어 확인 필요)", car);
-        wolfSSL_CTX_set_verify(s_cli_ctx, WOLFSSL_VERIFY_PEER, NULL);
+        ESP_LOGE(TAG, "클라우드 CA 읽기 실패 — 클라우드에 붙지 않음(펌웨어 확인 필요)");
     }
 
     int ls = socket(AF_INET, SOCK_STREAM, 0), one = 1;
@@ -1556,6 +1747,16 @@ static void listen_task(void *arg)
             close(c);
             continue;
         }
+        if (lt_ip(from.sin_addr.s_addr, true) > 0) {
+            /* 같은 기기의 옛 연결: 닫으라고 표시하고 메모리를 돌려받을 때까지 잠깐 기다린다(위 LT_WAIT_MS 설명) */
+            int64_t t_k = esp_timer_get_time();
+            while (lt_ip(from.sin_addr.s_addr, false) > 0 && esp_timer_get_time() - t_k < (int64_t)LT_WAIT_MS * 1000) {
+                vTaskDelay(pdMS_TO_TICKS(50));
+            }
+            int left = lt_ip(from.sin_addr.s_addr, false);
+            ESP_LOGW(TAG, "%s 다시 접속 — 옛 연결 닫음(%lld ms%s)", ip, (long long)((esp_timer_get_time() - t_k) / 1000),
+                     left ? ", 아직 남음" : "");
+        }
         if (atomic_load(&s_links) >= MAX_LINKS) {
             ESP_LOGW(TAG, "%s 접속 거절(동시 연결 %d개 초과)", ip, MAX_LINKS);
             hub_event(EV_LINK_REJECT, NULL, (int)(ntohl(from.sin_addr.s_addr) & 0xff), 0);
@@ -1574,7 +1775,6 @@ static void listen_task(void *arg)
 
 void hub_proxy_start(void)
 {
-    s_ctx_mx = xSemaphoreCreateMutex();
     s_hs_mx = xSemaphoreCreateMutex();
     s_dns_mx = xSemaphoreCreateMutex();
     s_fb_mx = xSemaphoreCreateMutex();

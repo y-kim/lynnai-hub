@@ -27,6 +27,7 @@
 #include "hub_bbox.h"
 #include "hub_sensors.h"
 #include "hub_diag.h"
+#include "hub_tls.h"
 
 static const char *TAG = "HUB_OTA";
 
@@ -59,6 +60,11 @@ static int image_kind(const esp_partition_t *p)
 #define TRIAL_MAX      3        /* 확정 못 한 부팅을 이만큼 허용 */
 #define TRIAL_OK_S     45       /* 이만큼 떠 있고 집 Wi-Fi 에 붙어 있으면 확정 */
 #define TRIAL_GIVEUP_S 300      /* 이때까지 확정 못 하면 재시작(실패 1회) */
+/* 기기(보일러·각방 모듈)가 새 펌웨어에 TLS 로 붙는지도 본다 — TLS 라이브러리를 바꾸는 판(2026-11-28 wolfSSL → BearSSL)이
+ * 기기를 못 받으면 허브는 멀쩡해 보여도 보일러 제어가 안 된다. 허브 AP 에 기기가 있으면 한 번은 붙어야 확정하고,
+ * 붙지 못한 채 실패만 TLS_FAIL_MAX 번이면 곧바로 이전 펌웨어로 되돌린다. 기기가 AP 에 하나도 없으면(기기 없는 허브·위성) 안 기다린다. */
+#define DEV_WAIT_S     150      /* AP 에 기기가 있는데 TLS 시도가 아직 없으면 이때까지 기다린다 */
+#define TLS_FAIL_MAX   3
 
 static uint8_t s_trial;         /* 이번 부팅이 몇 번째 시험 부팅인가(0 = 시험 아님) */
 static bool s_rolled_back;      /* 지난 OTA 가 되돌려졌나(관리 화면 안내용) */
@@ -164,6 +170,31 @@ void hub_ota_web_watch_start(void)
     xTaskCreate(web_watch_task, "web_watch", 2560, NULL, 2, NULL);
 }
 
+/* 이전 칸으로 되돌리고 재시작. 되돌릴 것이 없으면 false */
+static bool rollback_now(const char *why)
+{
+    const esp_partition_t *other = esp_ota_get_next_update_partition(NULL);
+    if (!other || image_kind(other) != IMG_KIND || esp_ota_set_boot_partition(other) != ESP_OK) {
+        ESP_LOGE(TAG, "%s — 되돌릴 이전 펌웨어가 없음, 이 펌웨어로 계속", why);
+        return false;
+    }
+    ESP_LOGE(TAG, "%s — 이전 펌웨어(%s)로 되돌리고 재시작", why, other->label);
+    hub_bbox_note("ota rollback: %s", why);
+    hub_ota_planned_reboot();                       /* 가스 사용량·부팅 기록 저장(시험 횟수도 건드리므로 아래에서 덮는다) */
+    ota_set("trial", 0);
+    ota_set("rb", 1);
+    early_clear();
+    vTaskDelay(pdMS_TO_TICKS(300));
+    esp_restart();
+    return true;
+}
+
+static int ap_station_count(void)
+{
+    wifi_sta_list_t sl;
+    return esp_wifi_ap_get_sta_list(&sl) == ESP_OK ? sl.num : 0;
+}
+
 static void trial_task(void *arg)
 {
     (void)arg;
@@ -172,17 +203,26 @@ static void trial_task(void *arg)
         int64_t up = esp_timer_get_time() / 1000000;
         wifi_ap_record_t ap;
         bool zb_ok = !(hub_uplink_mask() & HUB_UPLINK_ZIGBEE) || hub_zigbee_is_ready();   /* 스택이 떴나(가입은 망 사정이라 안 봄) */
-        if (up >= TRIAL_OK_S && esp_wifi_sta_get_ap_info(&ap) == ESP_OK && zb_ok && self_http_ok()) {
+        int tls_ok = 0, tls_fail = 0;
+        hub_tls_dev_stats(&tls_ok, &tls_fail);
+        if (!tls_ok && tls_fail >= TLS_FAIL_MAX) {
+            char why[80];
+            snprintf(why, sizeof(why), "새 펌웨어에 기기가 TLS 로 붙지 못함(실패 %d번)", tls_fail);
+            rollback_now(why);
+        }
+        /* 기기 쪽: 한 번 붙었거나, 시도가 없고 AP 에 기기도 없거나, 기다릴 만큼 기다렸으면 됨 */
+        bool dev_ok = tls_ok > 0 || (tls_fail == 0 && (ap_station_count() == 0 || up >= DEV_WAIT_S));
+        if (up >= TRIAL_OK_S && esp_wifi_sta_get_ap_info(&ap) == ESP_OK && zb_ok && dev_ok && self_http_ok()) {
             early_clear();
             ota_set("trial", 0);
             ota_set("rb", 0);
             s_trial = 0;
             s_rolled_back = false;
-            ESP_LOGW(TAG, "새 펌웨어 확정(부팅 %llds, 집 Wi-Fi 연결·웹 서버 응답)", (long long)up);
+            ESP_LOGW(TAG, "새 펌웨어 확정(부팅 %llds, 집 Wi-Fi 연결·웹 서버 응답·기기 TLS %d번 성공)", (long long)up, tls_ok);
             vTaskDelete(NULL);
         }
         if (up >= TRIAL_GIVEUP_S) {
-            ESP_LOGE(TAG, "새 펌웨어가 %d초 안에 확정되지 못함(집 Wi-Fi·웹 서버·Zigbee 스택) — 재시작(시험 %d/%d)", TRIAL_GIVEUP_S, s_trial, TRIAL_MAX);
+            ESP_LOGE(TAG, "새 펌웨어가 %d초 안에 확정되지 못함(집 Wi-Fi·웹 서버·Zigbee 스택·기기 TLS) — 재시작(시험 %d/%d)", TRIAL_GIVEUP_S, s_trial, TRIAL_MAX);
             esp_restart();
         }
     }
@@ -344,7 +384,7 @@ void hub_ota_render(char *out, size_t cap)
         strlcat(out, "<p class=warn>지난번에 올린 펌웨어는 정상 동작이 확인되지 않아 <b>이전 버전으로 되돌렸습니다</b>.</p>", cap);
     }
     if (s_trial) {
-        strlcat(out, "<p class=muted>새 펌웨어를 시험하는 중입니다 — 집 Wi-Fi 에 붙어 45초가 지나면 확정됩니다.</p>", cap);
+        strlcat(out, "<p class=muted>새 펌웨어를 시험하는 중입니다 — 집 Wi-Fi 에 붙고 기기가 다시 붙으면(45초 이후) 확정됩니다.</p>", cap);
     }
 
     const esp_app_desc_t *ad = esp_app_get_description();

@@ -13,7 +13,7 @@ typedef enum {
     EV_LINK_DEV_TLS,    /* a=IP 끝자리, b=소요 ms(음수=실패 코드) */
     EV_LINK_CLOUD_TLS,  /* a=IP 끝자리, b=소요 ms(음수=실패 코드) */
     EV_LINK_UP,         /* a=IP 끝자리 */
-    EV_LINK_CLOSE,      /* a=IP 끝자리, b=유지 ms; mac[0]=닫은 쪽(1 기기 2 클라우드 3 유휴 0 미연결) */
+    EV_LINK_CLOSE,      /* a=IP 끝자리, b=유지 ms; mac[0]=닫은 쪽(1 기기 2 클라우드 3 유휴 4 모드 바뀜 5 서버 로그인 거절 6 같은 기기가 다시 붙음 0 미연결) */
     EV_LINK_REJECT,     /* a=IP 끝자리 */
     EV_BOOTSTRAP,       /* a=IP 끝자리, b=1 성공 0 실패 */
     EV_ZB_JOIN_FAIL,    /* a=상태 코드, b=다음 재시도 ms */

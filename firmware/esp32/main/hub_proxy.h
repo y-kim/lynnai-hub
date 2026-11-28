@@ -33,6 +33,7 @@ void hub_proxy_test_block(int on);               /* 시험(재부팅하면 풀�
 bool hub_proxy_test_blocked(void);
 bool hub_proxy_handshaking(void);                 /* 기기 연결이 TLS 핸드셰이크 중인가(메모리가 빠듯한 때) */
 void hub_proxy_stack_free(int *link, int *up);    /* 연결·클라우드 태스크 스택 최소 여유(바이트, 0 = 모름) */
+void hub_proxy_tls_text(httpd_req_t *req);        /* 기기가 제안한 TLS 판·암호 방식과 고른 것(진단, bootlog?part=tls) */
 void hub_proxy_render(char *out, size_t cap);                     /* 관리 화면 '동작 모드' */
 void hub_proxy_now_html(char *out, size_t cap);                   /* 그 카드의 '현재 상태' 한 줄(GET /admin/mode-now) */
 bool hub_proxy_apply(const char *form, char *msg, size_t msglen);   /* POST /admin/mode */
