@@ -26,7 +26,7 @@ CLOUD_CRT, CLOUD_KEY = cert("cloud", "dev2.ckpush.com")
 HUB_CRT, HUB_KEY = cert("hub", "lynnai-nas-test")
 CLOUD_PORT, HUB_PORT = free_port(), free_port()
 os.environ.update(MODE="proxy", UPSTREAM_IP="127.0.0.1", UPSTREAM_PORT=str(CLOUD_PORT), UPSTREAM_CA=CLOUD_CRT,
-                  NAS_CERT=HUB_CRT, NAS_KEY=HUB_KEY, MQTT_PORT=str(HUB_PORT), RINNAI_IPS="127.0.0.1",
+                  NAS_CERT=HUB_CRT, NAS_KEY=HUB_KEY, MQTT_PORT=str(HUB_PORT), RINNAI_IPS="127.0.0.1,127.0.0.2",
                   FB_PROBE_S="1", ACCEPT_WAIT_S="2", AUTO_FALLBACK="1")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import hub_proxy                                             # noqa: E402  (환경변수를 먼저 정해야 한다)
@@ -86,9 +86,10 @@ def connect_packet(cid):
 
 class Device:
     """가짜 기기: 허브에 TLS 로 붙어 로그인(CONNECT)을 보내고 답(CONNACK 코드)을 받는다."""
-    def __init__(self, cid=b"dev"):
+    def __init__(self, cid=b"dev", src="127.0.0.1"):
+        """src = 기기의 IP(기기마다 다르다 — 같은 IP 의 새 연결은 허브가 옛 연결을 닫는다)"""
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
-        self.s = ctx.wrap_socket(socket.create_connection(("127.0.0.1", HUB_PORT), timeout=5))
+        self.s = ctx.wrap_socket(socket.create_connection(("127.0.0.1", HUB_PORT), timeout=5, source_address=(src, 0)))
         self.s.settimeout(6)
         self.s.sendall(connect_packet(cid))
 
@@ -176,11 +177,21 @@ time.sleep(0.2)
 
 print("[6] 다른 기기가 서버에 붙어 있으면 한 기기의 거절은 세지 않음")
 cloud.behave = "refuse_bad"
-good = Device(b"good"); check(good.connack() == 0 and wait_for(lambda: FB.ok_links == 1, 2), "멀쩡한 기기 연결됨")
+good = Device(b"good", src="127.0.0.2"); check(good.connack() == 0 and wait_for(lambda: FB.ok_links == 1, 2), "멀쩡한 기기 연결됨")
 for _ in range(3):
     b = Device(b"bad"); b.connack(); b.close(); time.sleep(0.3)
 check(not FB.active and FB.fails == 0, "거절당한 기기가 세 번 실패해도 폴백 아님")
 good.close()
+cloud.behave = "accept"
+wait_for(lambda: FB.ok_links == 0, 3)
+
+print("[7] 같은 기기(IP)가 다시 붙으면 옛 연결부터 닫음 — 실패로 세지 않음")
+old = Device(); check(old.connack() == 0 and wait_for(lambda: FB.ok_links == 1, 2), "옛 연결 로그인됨")
+other = Device(b"other", src="127.0.0.2"); check(other.connack() == 0, "다른 기기 연결")
+new = Device(); check(new.connack() == 0, "같은 기기의 새 연결도 로그인됨")
+check(old.closed_by_hub(3), "허브가 옛 연결을 닫음")
+check(wait_for(lambda: FB.ok_links == 2, 3) and FB.fails == 0 and not FB.active, "로그인된 연결 2개(새 연결·다른 기기), 실패 0")
+for x in (new, other): x.close()
 
 print(f"\n== {passed}통과 / {failed}실패 ==")
 sys.exit(1 if failed else 0)

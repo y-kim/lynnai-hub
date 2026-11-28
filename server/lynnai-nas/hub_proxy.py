@@ -373,6 +373,28 @@ def cloud_tls(timeout=10):
         raise CloudError(WHY_TLS, f"클라우드 인증서 이름 다름({cn!r} ≠ {UP_CN!r})")
     return up
 
+# 같은 기기(IP)의 새 연결이 오면 옛 연결부터 닫는다(펌웨어 hub_proxy.c 의 s_lt 와 같은 동작). 기기가 Wi-Fi 에서
+# 끊겼다 다시 붙으면 옛 연결은 죽은 채로 유휴 200초까지 남는다 — 그동안 옛 연결과 새 연결이 겹치지 않게.
+_live = {}                    # ip → 그 기기의 연결마다 하나씩 threading.Event (켜지면 그 연결이 닫는다)
+_live_lock = threading.Lock()
+KICKED = "같은 기기가 다시 붙음"
+
+def _kick_old(ip):
+    ev = threading.Event()
+    with _live_lock:
+        olds = _live.setdefault(ip, set())
+        for o in olds: o.set()
+        if olds: log(f"{ip} 다시 접속 — 옛 연결 {len(olds)}개 닫음")
+        olds.add(ev)
+    return ev
+
+def _forget(ip, ev):
+    with _live_lock:
+        olds = _live.get(ip)
+        if olds is not None:
+            olds.discard(ev)
+            if not olds: del _live[ip]
+
 def handle(raw, addr):
     # 등록된 린나이 기기만 TLS 종단(중계), 나머지(로거·헬스체크 등)는 passthrough 로 안 깨뜨린다.
     if not is_device(addr[0]):
@@ -382,6 +404,13 @@ def handle(raw, addr):
             except Exception: pass
             return
         passthrough(raw, addr); return
+    kick = _kick_old(addr[0])
+    try:
+        _handle_device(raw, addr, kick)
+    finally:
+        _forget(addr[0], kick)
+
+def _handle_device(raw, addr, kick):
     sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     try:
         sctx.minimum_version = ssl.TLSVersion.TLSv1; sctx.set_ciphers("DEFAULT@SECLEVEL=0")
@@ -395,19 +424,19 @@ def handle(raw, addr):
         except Exception: pass
         return
     if FB.local():                                 # 단독 모드이거나 폴백 중: 허브가 직접 받는다
-        return broker(down, addr)
+        return broker(down, addr, kick)
     try:
         up = cloud_tls()
     except Exception as e:
         log(f"{addr[0]} 클라우드 쪽 실패: {e}")
         if FB.fail(_why_of(e)):                    # 두 번째 실패(또는 이미 폴백 중): 이 연결부터 직접 받는다
-            return broker(down, addr)
+            return broker(down, addr, kick)
         down.close(); return
     log(f"{addr[0]} bridged  module({down.version()}) <-> cloud({up.version()})")
-    relay(down, up, addr)
+    relay(down, up, addr, kick)
 
 
-def relay(down, up, addr):
+def relay(down, up, addr, kick=None):
     """기기(down) ↔ 클라우드(up) 중계 — 한 스레드가 poll 로 양쪽을 다 읽고 쓴다(펌웨어 hub_proxy.c 와 같은 구조).
     파이썬 SSL 소켓은 한 객체를 두 스레드가 동시에 읽고 쓰면 TLS 기록이 깨질 수 있어(실측: 클라우드 쪽
     'wrong version number') 스레드를 나누지 않는다. 클라우드→기기는 다 온 패킷만 보내므로 기기 쪽 흐름은 늘 패킷
@@ -434,6 +463,8 @@ def relay(down, up, addr):
         while True:
             if FB.gen != gen:
                 why = "동작 방식 바뀜"; break
+            if kick is not None and kick.is_set():
+                why = KICKED; break
             if t_login is not None and not accepted and time.monotonic() - t_login > ACCEPT_WAIT_S:
                 why = f"서버가 로그인에 {ACCEPT_WAIT_S}초째 답이 없음"; up_why = WHY_NOREPLY; break
             with plock:
@@ -536,7 +567,7 @@ def _topics(t, body):
         return out
     return []
 
-def broker(down, addr):
+def broker(down, addr, kick=None):
     link = None; pending = []; plock = threading.Lock()
     if CORE is not None:
         def inject(pkt):
@@ -551,6 +582,8 @@ def broker(down, addr):
         while True:
             if FB.gen != gen:                    # 폴백이 끝남 → 끊어서 기기가 프록시로 다시 붙게
                 why = "동작 방식 바뀜"; break
+            if kick is not None and kick.is_set():
+                why = KICKED; break
             with plock:
                 q, pending[:] = pending[:], []
             for pkt in q:
