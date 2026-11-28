@@ -13,6 +13,7 @@
 
 #define PLUG_ROOM  0x01     /* 온습도계(센서 종류는 설정에서 고름) */
 #define PLUG_GAS   0x02     /* 가스 계량기 리드 스위치 */
+#define PLUG_WATER 0x04     /* 난방수 온도계(DS18B20 두 개 — 공급·환수, hub_water.c) */
 
 /* 플러그인이 등록하는 '즉시 동작'(재부팅 없음): 값 문자열 하나를 받아 처리. msg 에 결과 문구를 쓴다. */
 /* opt = 누른 버튼: ""(첫 버튼) 또는 "alt"(둘째 버튼 — hub_plugin_action_buttons 로 둔 경우) */
@@ -39,4 +40,5 @@ uint8_t hub_plugins_mask(void);                 /* 켜진 플러그인 비트 */
 /* 관리 화면 */
 void hub_plugins_render(char *out, size_t cap);  /* 카드들(HTML) */
 /* 폼 적용: op = "save"(설정+노출) | "add" | "del" | "pause" | "resume". 성공이면 true(호출부가 hub_sensors_reload), 실패면 err 에 이유 */
+/* 실패하면 false + err 에 까닭. 성공해도 err 에 알림 글을 쓸 수 있다(추가: 쓰게 된 핀, 기본 핀이 쓰이고 있어 바꾼 것) */
 bool hub_plugins_apply(const char *form, char *err, size_t errlen);

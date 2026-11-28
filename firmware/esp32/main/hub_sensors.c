@@ -38,6 +38,7 @@
 #include "hub_api.h"
 #include "hub_room_calc.h"
 #include "hub_bbox.h"
+#include "hub_water.h"
 
 static const char *TAG = "HUB_SENSORS";
 
@@ -124,8 +125,11 @@ static volatile bool s_bp_dirty;
 uint8_t hub_sensors_faults(void)
 {
     return (uint8_t)((s_room_fault && s_run_room_on ? PLUG_ROOM : 0) | (s_gas_fault && s_run_gas_on ? PLUG_GAS : 0) |
+                     (hub_water_fault() ? PLUG_WATER : 0) |
                      hub_plugins_paused_mask());     /* 멈춘 센서도 값이 안 오므로 오프라인으로 */
 }
+
+void hub_sensors_plugins_changed(void) { s_plug_dirty = true; }
 
 /* 플랫폼에 알림: [켜진 플러그인 비트][고장 비트]. 옛 드라이버는 첫 바이트만 본다 */
 static void send_plugins(void)
@@ -985,6 +989,7 @@ void hub_sensors_refresh(void)
     s_gas_dirty = true;
     s_plug_dirty = true;
     s_room_dirty = true;
+    hub_water_refresh();
 }
 
 /* 가스 플러그인의 '즉시 동작'(관리 화면): 지금 계량기 숫자에 맞춘다 */
@@ -1176,6 +1181,7 @@ void hub_sensors_reload(void)
     xSemaphoreTake(mx, portMAX_DELAY);
     gas_apply();
     room_apply();
+    hub_water_reload();
     xSemaphoreGive(mx);
     s_plug_dirty = true;                            /* 새 플러그인 목록을 플랫폼에 다시 알림 */
 }
@@ -1187,6 +1193,7 @@ void hub_sensors_start(void)
     gas_load();
     gas_apply();
     room_apply();
+    hub_water_start();
     xTaskCreate(announce_task, "hub_announce", 3072, NULL, 3, NULL);
 }
 

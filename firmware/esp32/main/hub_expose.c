@@ -86,7 +86,8 @@ static const ctl_t HUB_CTL[] = { { EXPOSE_HUB_TEMP, "허브 내부 온도 (칩 �
 static const struct {
     ctl_t ctl;
     const char *plugin;
-} PLUG_CTL[] = { { { EXPOSE_ROOM_DEV, "온습도계" }, "room" }, { { EXPOSE_GAS_DEV, "가스 계량기" }, "gas" } };
+} PLUG_CTL[] = { { { EXPOSE_ROOM_DEV, "온습도계" }, "room" }, { { EXPOSE_GAS_DEV, "가스 계량기" }, "gas" },
+                 { { EXPOSE_WATER_DEV, "난방수 온도계" }, "water" } };
 #define NP (int)(sizeof(PLUG_CTL) / sizeof(PLUG_CTL[0]))
 #define NB (int)(sizeof(BOILER_CTL) / sizeof(BOILER_CTL[0]))
 #define NR (int)(sizeof(ROOM_CTL) / sizeof(ROOM_CTL[0]))

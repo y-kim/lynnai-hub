@@ -54,6 +54,19 @@ static const plugin_t PLUGINS[] = {
         },
         .nfields = 2,
     },
+    {
+        .id = "water", .bit = PLUG_WATER, .name = "난방수 온도계 (DS18B20 공급·환수)", .def_on = false,
+        /* 선 연결 표(전원·접지·신호·풀업)는 room_wiring.js 가 데이터 핀 칸 위에 그린다(핀 번호를 따라감) */
+        .help = "DS18B20 두 개를 온수 공급 및 환수 금속배관에 서멀패드로 붙이고 클램프로 고정 후 보온재로 감싸세요. "
+                "배관 겉면이라 실제 온도보다 낮게 측정됩니다.",
+        .fields = {
+            { "pin", "데이터 핀", 11, 0, 30, true },
+            { "every", "재는 간격 (초)", 10, 5, 600, false },
+            { "order", "순서 (하나만 달았으면 그 하나의 역할)", 0, 0, 1, false,
+              "앞 주소가 공급 · 하나면 공급|앞 주소가 환수 · 하나면 환수" },
+        },
+        .nfields = 3,
+    },
 };
 #define NPLUG (int)(sizeof(PLUGINS) / sizeof(PLUGINS[0]))
 
@@ -261,7 +274,7 @@ void hub_plugins_render(char *o, size_t cap)
                  "\U0001f5d1️</button></form></span></div><p class=muted>%s</p>", p->id, p->help);
         cat(o, cap, t);
         if (s_head_fn[i]) {                         /* 카드에서 가장 먼저 보일 값 하나를 크게 */
-            char hv[64];
+            static char hv[256];                    /* 값 + 단위 꾸밈(span) — 64 면 잘렸다. httpd 스택이 빠듯해 static(웹 처리는 한 번에 하나) */
             hv[0] = 0;
             s_head_fn[i](hv, sizeof(hv));
             if (hv[0]) {
@@ -348,6 +361,24 @@ void hub_plugins_render(char *o, size_t cap)
 
 /* ---------------------------------------------------------------- 적용 */
 
+static bool pin_free(int pin);
+
+/* 켜진 다른 플러그인(idx 말고)이 이 핀을 쓰나. 쓰면 그 플러그인 번호, 아니면 -1 */
+static int pin_owner(int idx, int pin)
+{
+    for (int j = 0; j < NPLUG; j++) {
+        if (j == idx || !s_on[j]) {
+            continue;
+        }
+        for (int g = 0; g < PLUGINS[j].nfields; g++) {
+            if (PLUGINS[j].fields[g].pin && s_val[j][g] == pin) {
+                return j;
+            }
+        }
+    }
+    return -1;
+}
+
 static bool pin_free(int pin)
 {
     for (size_t k = 0; k < sizeof(FREE_PINS) / sizeof(FREE_PINS[0]); k++) {
@@ -411,12 +442,15 @@ bool hub_plugins_apply(const char *form, char *err, size_t errlen)
     }
     bool on = strcmp(op, "del") != 0;
     int vals[4];
+    bool typed[4] = { false };                       /* 폼에서 사람이 넣은 값인가(아니면 기본값·저장값) */
+    int moved_from[4] = { -1, -1, -1, -1 }, moved_owner[4] = { -1, -1, -1, -1 };   /* 비어 있는 핀으로 바꿨으면 원래 핀·쓰던 플러그인 */
     memcpy(vals, s_val[idx], sizeof(vals));
     if (on) {
         for (int f = 0; f < p->nfields; f++) {
             const field_t *fd = &p->fields[f];
             int v;
-            if (!form_int(form, fd->key, &v)) {
+            typed[f] = form_int(form, fd->key, &v);
+            if (!typed[f]) {
                 v = vals[f];                         /* 목록에서 '추가'는 폼에 필드가 없으니 기본값(저장값) 사용 */
             }
             if (v < fd->min || v > fd->max) {
@@ -429,6 +463,29 @@ bool hub_plugins_apply(const char *form, char *err, size_t errlen)
             }
             vals[f] = v;
         }
+        /* 목록에서 '추가'(핀을 고를 칸이 없음)인데 기본 핀을 이미 다른 플러그인이 쓰면 비어 있는 핀을 대신 고른다 —
+         * 안 그러면 핀을 바꿀 기회도 없이 추가가 막힌다. 고른 핀은 카드에 나오므로 거기서 바꾸면 된다 */
+        for (int f = 0; f < p->nfields; f++) {
+            if (!p->fields[f].pin || typed[f] || pin_owner(idx, vals[f]) < 0) {
+                continue;
+            }
+            for (size_t k = 0; k < sizeof(FREE_PINS) / sizeof(FREE_PINS[0]); k++) {
+                int c = FREE_PINS[k];
+                bool mine = false;                   /* 이 플러그인의 다른 핀 칸과도 겹치지 않게 */
+                for (int g = 0; g < p->nfields; g++) {
+                    if (g != f && p->fields[g].pin && vals[g] == c) {
+                        mine = true;
+                    }
+                }
+                if (!mine && pin_owner(idx, c) < 0) {
+                    ESP_LOGI(TAG, "%s: 기본 %d번 핀은 다른 플러그인이 써서 %d번으로", p->name, vals[f], c);
+                    moved_from[f] = vals[f];
+                    moved_owner[f] = pin_owner(idx, vals[f]);
+                    vals[f] = c;
+                    break;
+                }
+            }
+        }
         /* 핀 겹침: 이 플러그인 안 + 켜진 다른 플러그인 */
         for (int f = 0; f < p->nfields; f++) {
             if (!p->fields[f].pin) {
@@ -440,16 +497,10 @@ bool hub_plugins_apply(const char *form, char *err, size_t errlen)
                     return false;
                 }
             }
-            for (int j = 0; j < NPLUG; j++) {
-                if (j == idx || !s_on[j]) {
-                    continue;
-                }
-                for (int g = 0; g < PLUGINS[j].nfields; g++) {
-                    if (PLUGINS[j].fields[g].pin && s_val[j][g] == vals[f]) {
-                        snprintf(err, errlen, "%d번 핀은 '%s' 가 쓰고 있습니다", vals[f], PLUGINS[j].name);
-                        return false;
-                    }
-                }
+            int j = pin_owner(idx, vals[f]);
+            if (j >= 0) {
+                snprintf(err, errlen, "%d번 핀은 '%s' 가 쓰고 있습니다", vals[f], PLUGINS[j].name);
+                return false;
             }
         }
     }
@@ -484,6 +535,25 @@ bool hub_plugins_apply(const char *form, char *err, size_t errlen)
     }
     memcpy(s_val[idx], vals, sizeof(vals));
     ESP_LOGI(TAG, "%s %s", p->name, !on ? "삭제" : !strcmp(op, "add") ? "추가" : "저장");
+    /* 추가했으면 쓰게 된 핀을 알린다(배선할 곳) — 기본 핀이 쓰이고 있어 바꾼 것도 같이. 성공이어도 err 에 쓴다(알림 글) */
+    if (on && !strcmp(op, "add")) {
+        int o = snprintf(err, errlen, "%s 추가", p->name);
+        bool first = true;
+        for (int f = 0; f < p->nfields && o < (int)errlen; f++) {
+            if (!p->fields[f].pin) {
+                continue;
+            }
+            o += snprintf(err + o, errlen - (size_t)o, "%s%s %d번", first ? " — 핀: " : ", ", p->fields[f].label, vals[f]);
+            first = false;
+            if (moved_from[f] >= 0 && o < (int)errlen) {
+                o += snprintf(err + o, errlen - (size_t)o, "(기본 %d번은 '%s' 가 써서 바꿈)", moved_from[f],
+                              moved_owner[f] >= 0 ? PLUGINS[moved_owner[f]].name : "다른 플러그인");
+            }
+        }
+        if (!first && o < (int)errlen) {
+            snprintf(err + o, errlen - (size_t)o, ". 다른 핀을 쓰려면 카드에서 바꾸세요");
+        }
+    }
     return true;
 }
 
@@ -495,7 +565,11 @@ bool hub_plugins_action(const char *form, char *msg, size_t msglen)
         snprintf(msg, msglen, "잘못된 요청");
         return false;
     }
-    if (httpd_query_key_value(form, "value", value, sizeof(value)) != ESP_OK || !value[0]) {
+    httpd_query_key_value(form, "opt", opt, sizeof(opt));       /* 없으면 첫 버튼 */
+    if (httpd_query_key_value(form, "value", value, sizeof(value)) != ESP_OK) {
+        value[0] = 0;
+    }
+    if (!value[0] && strcmp(opt, "alt")) {          /* 둘째 버튼(예: 보정 지우기)은 값 없이도 — 그 플러그인이 판단 */
         snprintf(msg, msglen, "값이 필요합니다");
         return false;
     }
@@ -513,6 +587,5 @@ bool hub_plugins_action(const char *form, char *msg, size_t msglen)
         }
     }
     *w = 0;
-    httpd_query_key_value(form, "opt", opt, sizeof(opt));       /* 없으면 첫 버튼 */
     return s_act_fn[idx](value, opt, msg, msglen);
 }

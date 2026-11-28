@@ -15,6 +15,7 @@ void hub_sensors_refresh(void);
  *   가스 계량기: 보일러를 쓰는데(연소 10분 — 보일러 조절기가 없으면 '난방 중' 30분) 펄스가 없음. 이것은 경고라서
  *     새 드라이버·HA 는 기기를 온라인으로 두고 경고를 띄운다(멈춤과 구분: 셋째 바이트) */
 uint8_t hub_sensors_faults(void);
+void hub_sensors_plugins_changed(void);         /* 플러그인 고장 상태가 바뀜(다른 센서 모듈): 플러그인 알림을 곧 다시 */
 void hub_sensors_print(void);                   /* USB diag */
 
 /* 서버 API 용 */

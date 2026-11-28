@@ -31,6 +31,7 @@
 #include "hub_upstream.h"
 #include "hub_lan.h"
 #include "hub_sensors.h"
+#include "hub_water.h"
 #include "hub_tariff.h"
 #include "hub_proxy.h"
 #include "hub_diag.h"
@@ -487,6 +488,22 @@ static esp_err_t state_get(httpd_req_t *req)
         hub_sensors_room_info(ri, sizeof(ri));
         CHUNK("\"room_plugin\":%s,", ri);
     }
+    {   /* 난방수 온도계(공급·환수, °C — 없는 쪽은 null). delta = 공급 − 환수 */
+        float ws, wr;
+        int wage;
+        if (hub_water_get(&ws, &wr, &wage)) {
+            char a[16] = "null", b[16] = "null", d[16] = "null";
+            if (!isnan(ws)) snprintf(a, sizeof(a), "%.2f", ws);
+            if (!isnan(wr)) snprintf(b, sizeof(b), "%.2f", wr);
+            if (!isnan(ws) && !isnan(wr)) snprintf(d, sizeof(d), "%.2f", ws - wr);
+            CHUNK("\"water\":{\"supply\":%s,\"return\":%s,\"delta\":%s,\"age_s\":%d},", a, b, d, wage);
+        } else {
+            CHUNK("\"water\":null,");
+        }
+        char wi[240];
+        hub_water_info_json(wi, sizeof(wi));
+        CHUNK("\"water_plugin\":%s,", wi);
+    }
 
     gas_view_t g;
     uint32_t step;
@@ -674,6 +691,14 @@ static esp_err_t metrics_get(httpd_req_t *req)
         CHUNK("# TYPE lynnai_room_temperature_celsius gauge\nlynnai_room_temperature_celsius %.2f\n", tc);
         if (!isnan(rh)) {
             CHUNK("# TYPE lynnai_room_humidity_percent gauge\nlynnai_room_humidity_percent %.1f\n", rh);
+        }
+    }
+    {
+        float ws, wr;
+        int wage;
+        if (hub_water_get(&ws, &wr, &wage) && wage < 600) {
+            if (!isnan(ws)) CHUNK("# TYPE lynnai_water_supply_celsius gauge\nlynnai_water_supply_celsius %.2f\n", ws);
+            if (!isnan(wr)) CHUNK("# TYPE lynnai_water_return_celsius gauge\nlynnai_water_return_celsius %.2f\n", wr);
         }
     }
     gas_view_t g;

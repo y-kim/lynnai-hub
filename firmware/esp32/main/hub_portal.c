@@ -16,6 +16,7 @@
 #include "lwip/sockets.h"
 #include "esp_netif.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -483,13 +484,25 @@ static esp_err_t page_end(httpd_req_t *req, const char *extra)
 
 static esp_err_t admin_page(httpd_req_t *req, const char *msg, bool ok)
 {
-    const size_t cap = 16384;           /* 섹션별 버퍼 — 섹션 하나씩 만들어 청크로 보낸다(조각화에 강함) */
+    /* 섹션별 버퍼 — 섹션 하나씩 만들어 청크로 보낸다. 16KB 를 바라지만, 힙이 조각나 그만한 연속 블록이 없으면(2026-11-29
+     * 2층 허브: 남은 39KB 인데 가장 큰 블록 14.3KB → 500) 있는 만큼(최소 6KB)으로. 섹션이 버퍼를 넘치면 기록에 남긴다. */
+    size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+    size_t cap = 16384;
+    if (largest < cap + 1024) {
+        cap = largest > 7168 ? largest - 1024 : 6144;
+    }
     char *b = calloc(1, cap);
     if (!b) {
+        ESP_LOGE(TAG, "관리 화면: 버퍼 %u B 를 못 잡음(가장 큰 블록 %u B)", (unsigned)cap, (unsigned)largest);
         return httpd_resp_send_500(req);
     }
+    size_t sec_max = 0;
+    int sec_max_line = 0;
     page_begin(req, "LYNNAI Hub 관리");
-#define FLUSH() do { if (b[0]) { httpd_resp_sendstr_chunk(req, b); b[0] = '\0'; } } while (0)
+#define FLUSH() do { size_t _l = strlen(b); \
+        if (_l > sec_max) { sec_max = _l; sec_max_line = __LINE__; } \
+        if (_l + 1 >= cap) ESP_LOGW(TAG, "관리 화면: %d줄 섹션이 버퍼(%u B)를 넘침 — 잘림", __LINE__, (unsigned)cap); \
+        if (b[0]) { httpd_resp_sendstr_chunk(req, b); b[0] = '\0'; } } while (0)
     strlcat(b, "<h1>LYNNAI Hub 관리</h1><p class=muted>기기 ", cap);
     cat_esc(b, cap, s_st->device_id);
     strlcat(b, " · 펌웨어 <b>", cap);               /* 버전은 빌드할 때의 git 태그에서 온다(릴리즈 판이면 v0.3 처럼 딱 떨어진다) */
@@ -562,6 +575,8 @@ static esp_err_t admin_page(httpd_req_t *req, const char *msg, bool ok)
                "<p class=muted>바꾸면 바로 로그아웃됩니다 — 새 암호로 다시 로그인하세요. 암호를 잊으면 허브를 공장 초기화해야 합니다.</p></div>", cap);
     FLUSH();
 #undef FLUSH
+    ESP_LOGI(TAG, "관리 화면: 버퍼 %u B(가장 큰 블록 %u B), 가장 큰 섹션 %u B(%d줄)", (unsigned)cap, (unsigned)largest,
+             (unsigned)sec_max, sec_max_line);
     free(b);
     return page_end(req, ADMIN_EXTRA);
 }
@@ -738,7 +753,7 @@ static esp_err_t plugin_post(httpd_req_t *req)
     if (!authed(req)) {
         return login_page(req, "로그인이 필요합니다");
     }
-    char body[512], err[96] = "";
+    char body[512], err[300] = "";
     if (read_body(req, body, sizeof(body)) < 0) {
         return admin_page(req, "잘못된 요청", false);
     }
@@ -746,6 +761,10 @@ static esp_err_t plugin_post(httpd_req_t *req)
         return admin_page(req, err, false);
     }
     xTaskCreate(reload_task, "sens_reload", 3072, NULL, 5, NULL);
+    if (err[0]) {                                    /* 추가: 쓰게 된 핀 알림 */
+        strlcat(err, " (재부팅 없음)", sizeof(err));
+        return admin_page(req, err, true);
+    }
     return admin_page(req, "저장했습니다 (센서만 다시 적용, 재부팅 없음)", true);
 }
 
