@@ -196,4 +196,4 @@ Gas bill: with a pulse gas meter on the hub — or, without one, the boiler's ow
 billing period's gas and bill and shows them on the admin page, the SmartThings boiler card and Home Assistant.
 
 License: MIT (see `LICENSE`) for this repository's source. The firmware binary also contains third-party components
-— notably wolfSSL under GPL-3.0 — see `NOTICE`.
+(BearSSL — MIT, ESP-IDF — Apache-2.0, Espressif's Zigbee library) — see `NOTICE`.
