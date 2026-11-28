@@ -1,0 +1,12 @@
+name: lynnai-water1
+# 난방수 온도계에 프로브를 하나만 단 경우(공급이나 환수 하나 — 허브 '순서' 설정). 그 온도 하나만.
+# 둘 다 달면 드라이버가 lynnai-water(공급·환수·차이)로 바꾼다.
+components:
+  - id: main
+    capabilities:
+      - id: temperatureMeasurement
+        version: 1
+      - id: refresh
+        version: 1
+    categories:
+      - name: TempHumiditySensor

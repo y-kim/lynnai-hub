@@ -137,7 +137,8 @@ core.setup(driver, { send = function(_, text) sent_cmds[#sent_cmds + 1] = text; 
                      on_hub_init = function() end })
 
 ----------------------------------------------------------------- 메시지 빌더
-local CMD = { STATE = 0x01, LINKS = 0x02, ROOM = 0x03, GAS = 0x04, PLUGINS = 0x05, EXPOSE = 0x06, PAIRS = 0x07, TARIFF = 0x09, MODELS = 0x0d }
+local CMD = { STATE = 0x01, LINKS = 0x02, ROOM = 0x03, GAS = 0x04, PLUGINS = 0x05, EXPOSE = 0x06, PAIRS = 0x07, TARIFF = 0x09, MODELS = 0x0d,
+  WATER = 0x10 }
 local function mac3(hex)      -- "a1b2c3" -> 3 bytes
   return string.char(tonumber(hex:sub(1, 2), 16), tonumber(hex:sub(3, 4), 16), tonumber(hex:sub(5, 6), 16))
 end
@@ -1212,6 +1213,50 @@ msg(CMD.PLUGINS, "")
 check((driver._children["gas"] or hub:get_child_by_parent_assigned_key("gas")) ~= nil, "빈 플러그인 알림 → 가스 기기 그대로")
 state(6, "a1b2c3", "1011")                                                -- 깨진(짧은) 보일러 상태
 check(driver._children["ba1b2c3"] ~= nil and lastv("ba1b2c3", "main", "switch") == "on", "짧은 상태 하나로 보일러가 빠지지 않음")
+
+
+print("[난방수] 난방수 온도계(플러그인 4): 공급·환수·차이, 센서 하나·고장·노출·플러그인 끔")
+reset()
+msg(CMD.PLUGINS, string.char(4, 0, 0))
+msg(CMD.WATER, string.pack("<i2i2", 6543, 5212))
+local w = driver._children["water"]
+local function wt(comp) local v = lastv("water", comp, "temperature"); return type(v) == "table" and v.value or v end
+check(w ~= nil and created["water"].profile == "lynnai-water", "난방수 온도 기기 생김(lynnai-water)")
+check(created["water"].label:find("난방수 온도", 1, true) ~= nil, "이름 '난방수 온도'")
+check(wt("main") == 65.4 and wt("ret") == 52.1, "공급 65.4 · 환수 52.1")
+check(math.abs(wt("diff") - 13.3) < 1e-9, "차이 13.3")
+check(w._online == true, "온라인")
+msg(CMD.WATER, string.pack("<i2i2", 6000, 0x7FFF))                       -- 환수 센서가 안 읽힘
+check(wt("main") == 60.0 and wt("ret") == 52.1, "없는 쪽은 옛 값 그대로, 있는 쪽만 갱신")
+msg(CMD.PLUGINS, string.char(4, 4, 0))                                   -- 고장(아무 센서도 응답 없음)
+check(w._online == false, "고장 → 오프라인")
+msg(CMD.PLUGINS, string.char(4, 0, 0))
+check(w._online == true, "고장 풀림 → 다시 온라인")
+expose(0x7FFFFFFF & ~(1 << 28), {})                                     -- 노출 설정에서 난방수 온도계 끔
+check(driver._children["water"] == nil, "노출 끔(비트 28) → 기기 지움")
+expose(0x7FFFFFFF, {})
+check(driver._children["water"] ~= nil, "노출 다시 켬 → 다시 생김(값이 있으니)")
+msg(CMD.PLUGINS, string.char(0, 0, 0))
+check(driver._children["water"] == nil, "플러그인 끔 → 기기 지움")
+msg(CMD.WATER, string.pack("<i2i2", 6543, 5212))
+check(driver._children["water"] ~= nil, "다시 값이 오면 다시 생김")
+
+
+print("[난방수 하나] 프로브 하나(환수만): lynnai-water1 에 그 온도 하나 → 둘 다 오면 lynnai-water 로")
+reset()
+msg(CMD.PLUGINS, string.char(4, 0, 0))
+msg(CMD.WATER, string.pack("<i2i2", 0x7FFF, 4811))
+local w1 = driver._children["water"]
+local function wt1(comp) local v = lastv("water", comp, "temperature"); return type(v) == "table" and v.value or v end
+check(w1 ~= nil and created["water"].profile == "lynnai-water1", "하나뿐 → lynnai-water1 로 만듦")
+check(wt1("main") == 48.1 and lastv("water", "ret", "temperature") == nil, "대표 칸에 환수 48.1(ret 칸은 안 씀)")
+check(lastv("water", "diff", "temperature") == nil, "차이 없음")
+msg(CMD.WATER, string.pack("<i2i2", 6543, 4811))
+check(w1.profile.id == "lynnai-water", "둘 다 옴 → lynnai-water 로 바꿈")
+check(wt1("main") == 65.4 and wt1("ret") == 48.1, "공급 65.4 · 환수 48.1")
+msg(CMD.WATER, string.pack("<i2i2", 6600, 0x7FFF))                        -- 환수가 잠깐 안 읽힘
+check(w1.profile.id == "lynnai-water", "하나가 잠깐 빠져도 칸 구성 그대로")
+check(wt1("main") == 66.0 and wt1("ret") == 48.1, "공급만 갱신")
 
 print(string.format("\n== %d통과 / %d실패 ==", pass, fail))
 os.exit(fail == 0 and 0 or 1)

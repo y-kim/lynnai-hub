@@ -1,0 +1,23 @@
+name: lynnai-water
+# 난방수 온도계(허브 플러그인 'water', DS18B20 두 개). 대표 = 공급 온도, 상세에 환수·차이(공급 − 환수).
+# 배관 겉면에서 잰 값이라 물 온도보다 조금 낮다(허브 관리 화면의 도움말).
+components:
+  - id: main
+    label: 공급
+    capabilities:
+      - id: temperatureMeasurement
+        version: 1
+      - id: refresh
+        version: 1
+    categories:
+      - name: TempHumiditySensor
+  - id: ret
+    label: 환수
+    capabilities:
+      - id: temperatureMeasurement
+        version: 1
+  - id: diff
+    label: 공급−환수 차이
+    capabilities:
+      - id: temperatureMeasurement
+        version: 1

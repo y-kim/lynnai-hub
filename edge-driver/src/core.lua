@@ -9,7 +9,7 @@
 --   ST → 허브  0x00 명령 "f06@<mac> b1=1" / "f09@<mac> a0=7,d4=10" / "refresh" (여러 개는 ";")
 --               "hub mode=proxy" / "hub mode=standalone" (허브의 동작 모드 — 이것만 단독으로 보낸다)
 --
--- 자식 기기 키: 보일러 = "b"..mac, 존 = "t"..mac.."_"..slot. 센서는 "room"/"gas"(허브 1개당 하나).
+-- 자식 기기 키: 보일러 = "b"..mac, 존 = "t"..mac.."_"..slot. 센서는 "room"/"gas"/"water"(허브 1개당 하나).
 -- 짝(어느 f09가 어느 f06에 붙나)은 1단계에선 '보일러가 하나뿐이면 암묵 연동'. 2단계에서 관리 화면 수동 지정.
 local capabilities = require "st.capabilities"
 local log = require "log"
@@ -22,6 +22,7 @@ local CMD_BOILCFG = 0x0c   -- 보일러 설정: [온수 예열 자동 끄기(분
 local CMD_ALIVE = 0x0a
 local CMD_MODELS = 0x0d   -- 모델코드: ([종류][MAC끝3][모델코드 1바이트]) * n — 온수·난방수 온도 표를 고른다(허브 v0.8~)
 local CMD_LABELS = 0x0e   -- 허브 라벨: ([종류][MAC끝3][len][UTF-8 라벨]) * n — 그 기기를 품은 허브 라벨("1층"/"2층"). 방 이름 앞에 붙인다(허브 v0.9~)
+local CMD_WATER = 0x10    -- 난방수 온도계: [공급 s16][환수 s16] 1/100 °C, 0x7FFF = 그 센서 없음(허브 플러그인 'water', DS18B20)
 local CMD_BILL = 0x0f     -- 이번 청구 기간 가스: [기준 1 계량기|2 보일러][사용량 L u32][예상 청구액 원 u32], 모르면 [0] — 보일러 카드의 '가스 요금'(허브 v1.0~)
 local KIND_F06, KIND_F09 = 6, 9
 
@@ -167,7 +168,7 @@ end
 --   숨김 비트(기기별): bit0 = 기기 자신(보일러 조절기), bit1~7 = 온도 조절기의 방 z1~z7(ZONES[id].n)
 local ALL_VISIBLE = 0x7FFFFFFF   -- 펌웨어 ALL_BITS 와 같게
 local BIT = { power = 1, heat_mode = 2, heat_type = 3, heat_temp = 4, hw = 5, hw_temp = 6, preheat = 7,
-  room_on = 8, room_set = 9, room_out = 10, hub_temp = 11, room_resv = 12, boil_bill = 13, room = 29, gas = 30 }
+  room_on = 8, room_set = 9, room_out = 10, hub_temp = 11, room_resv = 12, boil_bill = 13, water = 28, room = 29, gas = 30 }
 local function parse_expose(s, raw)
   s.vis = string.unpack("<I4", raw)
   s.hidden = {}
@@ -198,7 +199,7 @@ local function is_child(device) return device.parent_assigned_child_key ~= nil e
 local function parent_of(device) return is_child(device) and device:get_parent_device() or device end
 
 -- ------------------------------------------------------------------ 기기 키
-local ROOM_KEY, GAS_KEY = "room", "gas"
+local ROOM_KEY, GAS_KEY, WATER_KEY = "room", "gas", "water"
 local function bkey(mac) return "b" .. mac end
 local function vbkey(mac) return "v" .. mac end       -- 가상 보일러(단독 써머스탯용)
 local function zkey(mac, id) return "t" .. mac .. "_" .. id end
@@ -213,7 +214,7 @@ local function parse_key(key)
   if vmac then return "vboiler", vmac end
   local m, id = key:match("^t(%x+)_(z%d)$")
   if m then return "zone", m, id end
-  if key == ROOM_KEY or key == GAS_KEY then return key end
+  if key == ROOM_KEY or key == GAS_KEY or key == WATER_KEY then return key end
 end
 -- 보일러 명령 대상 토픽 접두어: 실보일러 → f06@, 가상(단독) → 그 써머스탯의 f09@
 local function boiler_prefix(kind, mac) return (kind == "vboiler" and "f09@" or "f06@") .. mac end
@@ -986,7 +987,7 @@ end
 -- 허브에 직접 꽂은 센서(허브 1개당 하나) — 식별 MAC 없음, 키 고정
 -- 허브가 고장으로 본 센서(플러그인 알림의 둘째 바이트: 1 온습도계 응답 없음, 2 보일러를 쓰는데 가스 펄스 없음).
 -- 온습도계는 오프라인. 가스 계량기의 '펄스 없음'은 경고라 온라인 그대로 두고 알린다(멈춤만 오프라인).
-local FAULT_ROOM, FAULT_GAS = 1, 2
+local FAULT_ROOM, FAULT_GAS, FAULT_WATER = 1, 2, 4
 local function faulty(parent, bit) return ((hub_state(parent).plug_fault or 0) & bit) ~= 0 end
 
 local function show_room(parent)
@@ -1007,6 +1008,52 @@ local function on_room(parent, b)
   if not visible(parent, BIT.room) then return end
   create_child(parent, ROOM_KEY, "다용도실 온습도", "lynnai-room", "sht31")
   show_room(parent)
+end
+
+-- 난방수 온도계(허브 플러그인 'water'): 공급(main)·환수(ret)·차이(diff).
+-- 프로브를 하나만 달면(허브가 없는 쪽을 0x7FFF 로 보냄) 그 하나만 보이는 lynnai-water1 — 대표 칸에 그 온도.
+-- 한 번이라도 둘 다 온 적이 있으면 lynnai-water(둘 중 하나가 잠깐 안 읽혀도 칸 구성은 그대로). 기기에 기억해 둔다.
+-- 하나도 응답하지 않거나(허브의 고장 비트 4) 멈추면 오프라인.
+local WATER_NONE = 0x7FFF
+local function water_both(parent, child)
+  local s = hub_state(parent)
+  return s.water_both or (child and child:get_field("water_both") == true) or false
+end
+local function create_water(parent)
+  create_child(parent, WATER_KEY, "난방수 온도", water_both(parent) and "lynnai-water" or "lynnai-water1", "ds18b20")
+end
+local function show_water(parent)
+  local child = parent:get_child_by_parent_assigned_key(WATER_KEY)
+  if child and faulty(parent, FAULT_WATER) then return go_offline(child, false, true) end
+  local v = hub_state(parent).water
+  if not child or not v then return end
+  local both = water_both(parent, child)
+  if both and not child:get_field("water_both") then child:set_field("water_both", true, { persist = true }) end
+  local profile = both and "lynnai-water" or "lynnai-water1"
+  if applied[child.id] ~= profile then                     -- 프로브 수에 맞는 칸 구성(바뀔 때만)
+    applied[child.id] = profile
+    child:try_update_metadata({ profile = profile })
+  end
+  mark_online(child)
+  local function temp(x) return { capabilities.temperatureMeasurement.temperature, { value = math.floor(x / 10 + 0.5) / 10, unit = "C" } } end
+  if both then
+    if v[1] ~= WATER_NONE then emit_group(child, "main", { temp(v[1]) }) end
+    if v[2] ~= WATER_NONE then emit_group(child, "ret", { temp(v[2]) }) end
+    if v[1] ~= WATER_NONE and v[2] ~= WATER_NONE then emit_group(child, "diff", { temp(v[1] - v[2]) }) end
+  else
+    local one = v[1] ~= WATER_NONE and v[1] or v[2]       -- 하나뿐: 공급이든 환수든 대표 칸에
+    if one ~= WATER_NONE then emit_group(child, "main", { temp(one) }) end
+  end
+end
+
+local function on_water(parent, b)
+  if #b < 4 then return end
+  local s = hub_state(parent)
+  s.water = { string.unpack("<i2i2", b) }
+  if s.water[1] ~= WATER_NONE and s.water[2] ~= WATER_NONE then s.water_both = true end
+  if not visible(parent, BIT.water) then return end
+  create_water(parent)
+  show_water(parent)
 end
 
 -- 도시가스 요금(기본값: 서울 코원, 한국도시가스협회 ’26.11 주택난방 · 각 시·도 보정계수 고시)
@@ -1182,7 +1229,8 @@ local function on_gas(parent, b)
   show_gas(parent)
 end
 
-local PLUGIN_CHILD = { [1] = { key = ROOM_KEY, field = "room" }, [2] = { key = GAS_KEY, field = "gas" } }
+local PLUGIN_CHILD = { [1] = { key = ROOM_KEY, field = "room" }, [2] = { key = GAS_KEY, field = "gas" },
+  [4] = { key = WATER_KEY, field = "water" } }
 local function on_plugins(parent, b)
   if #b == 0 then return end                         -- 빈 알림 하나로 온습도·가스 기기를 지우지 않는다
   local m = b:byte(1) or 0
@@ -1201,6 +1249,7 @@ local function on_plugins(parent, b)
   if s.plug_fault ~= was or s.plug_pause ~= was_pause then                        -- 바뀐 순간에만(5분마다 오는 알림으로 값을 다시 내보내지 않게)
     show_room(parent)
     show_gas(parent)
+    show_water(parent)
   end
 end
 
@@ -1264,11 +1313,13 @@ local function on_expose(parent, b)
   apply_hub_caps(parent)
   sync(ROOM_KEY, visible(parent, BIT.room), s.room ~= nil, function() create_child(parent, ROOM_KEY, "다용도실 온습도", "lynnai-room", "sht31") end)
   sync(GAS_KEY, visible(parent, BIT.gas), s.gas ~= nil, function() create_child(parent, GAS_KEY, "가스 계량기", "lynnai-gas", "gasmeter") end)
+  sync(WATER_KEY, visible(parent, BIT.water), s.water ~= nil, function() create_water(parent) end)
   if changed then
     driver:call_with_delay(3, function()
       refresh_all(parent)
       show_room(parent)
       show_gas(parent)
+      show_water(parent)
     end)
   end
 end
@@ -1481,6 +1532,7 @@ local function device_init(_, device)
       refresh_all(parent)
       show_room(parent)
       show_gas(parent)
+      show_water(parent)
     end
     return
   end
@@ -1663,7 +1715,7 @@ local function on_alive(parent, b)
   parent:emit_component_event(chip, capabilities.temperatureMeasurement.temperature({ value = math.floor(t * 10 + 0.5) / 10, unit = "C" }))
 end
 
-local HANDLERS = { [CMD_ALIVE] = on_alive, [CMD_STATE] = on_state, [CMD_LINKS] = on_links, [CMD_ROOM] = on_room, [CMD_GAS] = on_gas,
+local HANDLERS = { [CMD_ALIVE] = on_alive, [CMD_STATE] = on_state, [CMD_LINKS] = on_links, [CMD_ROOM] = on_room, [CMD_GAS] = on_gas, [CMD_WATER] = on_water,
   [CMD_PLUGINS] = on_plugins, [CMD_EXPOSE] = on_expose, [CMD_PAIRS] = on_pairs, [CMD_FORGET] = on_forget,
   [CMD_TARIFF] = on_tariff, [CMD_MODE] = on_mode, [CMD_BOILCFG] = on_boilcfg, [CMD_MODELS] = on_models,
   [CMD_LABELS] = on_labels, [CMD_BILL] = on_bill }
@@ -1679,6 +1731,7 @@ function M.info_changed(_, device)
     refresh_all(parent)
     show_room(parent)
     show_gas(parent)
+    show_water(parent)
   end
 end
 
