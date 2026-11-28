@@ -58,7 +58,7 @@ nav.tabs a:hover { background: var(--wash); }
 }
 .btn:hover { background: var(--wash); }
 .btn:disabled { opacity: .4; cursor: default; }
-#rangeLabel { color: var(--ink2); font-variant-numeric: tabular-nums; font-size: 13px; }
+#rangeLabel, .rlab { color: var(--ink2); font-variant-numeric: tabular-nums; font-size: 13px; }
 label.auto { color: var(--ink2); font-size: 13px; display: inline-flex; gap: 6px; align-items: center; }
 main.loading .view { opacity: .55; transition: opacity .15s; }
 .view[hidden] { display: none; }
@@ -161,6 +161,7 @@ td.t { font-variant-numeric: tabular-nums; color: var(--ink2); }
   <nav class="tabs" role="tablist" aria-label="보기">
     <a href="#rooms" role="tab" data-tab="rooms">방 온도</a>
     <a href="#boiler" role="tab" data-tab="boiler">보일러·가스</a>
+    <a href="#tariff" role="tab" data-tab="tariff">가스 요금</a>
     <a href="#events" role="tab" data-tab="events">이벤트</a>
     <a href="#hub" role="tab" data-tab="hub">허브 연결</a>
     <a href="#settings" role="tab" data-tab="settings">설정</a>
@@ -180,6 +181,7 @@ td.t { font-variant-numeric: tabular-nums; color: var(--ink2); }
   <main id="main">
     <section class="view" id="v-rooms" hidden></section>
     <section class="view" id="v-boiler" hidden></section>
+    <section class="view" id="v-tariff" hidden></section>
     <section class="view" id="v-events" hidden></section>
     <section class="view" id="v-hub" hidden></section>
     <section class="view set" id="v-settings" hidden>
@@ -238,7 +240,7 @@ const $ = s => document.querySelector(s);
 const NS = "http://www.w3.org/2000/svg";
 const HOUR = 36e5, DAY = 864e5;
 const PRESETS = [["6시간", 6 * HOUR], ["24시간", DAY], ["3일", 3 * DAY], ["7일", 7 * DAY], ["30일", 30 * DAY]];
-const TABS = ["rooms", "boiler", "events", "hub", "settings"];
+const TABS = ["rooms", "boiler", "tariff", "events", "hub", "settings"];
 const TYPE_KO = {
   boot: "허브 부팅", ap_join: "AP 붙음", ap_leave: "AP 떨어짐", sta_up: "Wi-Fi 연결", sta_down: "Wi-Fi 끊김",
   link_open: "클라우드 연결 시작", link_dev_tls: "기기 TLS", link_cloud_tls: "클라우드 TLS", link_up: "클라우드 연결됨",
@@ -249,7 +251,7 @@ const TYPE_KO = {
 };
 
 /* ---------------------------------------------------------------- 상태 */
-const st = { span: DAY, end: null, tab: "rooms", types: [] };
+const st = { span: DAY, end: null, tab: "rooms", types: [], toff: 0, tday: null };   // toff·tday: 가스 요금 탭의 청구 기간·고른 날
 try { Object.assign(st, JSON.parse(localStorage.getItem("hubwatch") || "{}")); } catch (e) {}
 st.end = null;                                   // 열 때는 늘 '지금'
 const save = () => { try { localStorage.setItem("hubwatch", JSON.stringify({ span: st.span, types: st.types })); } catch (e) {} };
@@ -356,7 +358,10 @@ function frame(box, o) {
   box.textContent = "";
   const W = Math.max(260, box.clientWidth), H = o.height || 170;
   const stripH = o.strip ? 12 : 0;
-  const m = { l: 38, r: 10, t: 8, b: 20 + stripH };
+  // y2Fmt: 오른쪽에 같은 눈금의 다른 단위(예: 요금). y2Same: 오른쪽에 왼쪽 눈금 글자를 한 번 더 — 같은 탭의
+  // 다른 그래프(오른쪽에 요금 눈금)와 x축 오른쪽 끝을 맞추려고
+  if (o.y2Same && !o.y2Fmt) o = { ...o, y2Fmt: o.yFmt || (v => v) };
+  const m = { l: 38, r: o.y2Fmt ? 56 : 10, t: 8, b: 20 + stripH };
   const svg = s("svg", { class: "chart", width: W, height: H, viewBox: `0 0 ${W} ${H}`, role: "img", tabindex: 0 }, box);
   if (o.label) svg.setAttribute("aria-label", o.label);
   const pw = W - m.l - m.r, ph = H - m.t - m.b;
@@ -365,6 +370,7 @@ function frame(box, o) {
   for (const v of o.yTicks) {
     s("line", { x1: m.l, x2: W - m.r, y1: Y(v), y2: Y(v), style: `stroke:var(${v === o.yLo ? "--axis" : "--grid"});stroke-width:1` }, svg);
     s("text", { x: m.l - 6, y: Y(v) + 3.5, "text-anchor": "end" }, svg).textContent = o.yFmt ? o.yFmt(v) : v;
+    if (o.y2Fmt) s("text", { x: W - m.r + 6, y: Y(v) + 3.5, "text-anchor": "start" }, svg).textContent = o.y2Fmt(v);
   }
   for (const [t, lab] of timeTicks(o.x0, o.x1, pw)) {
     const x = X(t);
@@ -473,23 +479,24 @@ function barChart(box, o) {
       const x = f.X(t) + (sw - bw) / 2;
       const r = i === segs.length - 1 ? Math.min(4, bw / 2, hgt) : 0;   // 맨 위만 둥글게, 바닥은 각지게
       const d = `M${x},${bottom}V${y + r}Q${x},${y} ${x + r},${y}H${x + bw - r}Q${x + bw},${y} ${x + bw},${y + r}V${bottom}Z`;
-      s("path", { d, style: `fill:var(${sr.color})` }, f.svg);
+      s("path", { d, style: `fill:var(${o.sel === t ? "--s2" : sr.color})` }, f.svg);   // 고른 막대는 다른 색
     });
   }
   crosshair(f, times, stepMs, t => ({
     title: fmtCell(t, o.step),
     rows: o.stack.map((sr, i) => ({ name: sr.name, color: sr.color, kind: "rect", value: o.fmt(maps[i].get(t) || 0) }))
       .concat(o.stack.length > 1 ? [{ name: "합계", color: "--grid", kind: "rect", value: o.fmt(tot(t)) }] : []),
-  }), true);
+  }), true, o.onPick);
 }
 
 // 포인터·키보드로 가장 가까운 칸을 찾는다. 막대는 칸 전체가 과녁.
-function crosshair(f, times, stepMs, read, bars) {
+function crosshair(f, times, stepMs, read, bars, onPick) {
   if (!times.length) return;
   const line = s("line", { y1: f.m.t, y2: f.m.t + f.ph, style: "stroke:var(--axis);stroke-width:1", visibility: "hidden" }, f.svg);
   const band = bars ? s("rect", { y: f.m.t, height: f.ph, style: "fill:var(--wash)", visibility: "hidden" }, f.svg) : null;
   const dots = [];
-  const hit = s("rect", { x: f.m.l, y: 0, width: f.pw, height: f.H, style: "fill:transparent" }, f.svg);
+  // 과녁은 오른쪽 끝까지: 마지막 칸(아직 끝나지 않은 지금 칸)의 막대는 그림 영역 밖 오른쪽 여백으로 삐져나온다
+  const hit = s("rect", { x: f.m.l, y: 0, width: f.W - f.m.l, height: f.H, style: "fill:transparent" }, f.svg);
   let idx = times.length - 1;
   function show(i, cx, cy) {
     idx = Math.max(0, Math.min(times.length - 1, i));
@@ -499,7 +506,8 @@ function crosshair(f, times, stepMs, read, bars) {
     else { line.setAttribute("x1", x); line.setAttribute("x2", x); line.setAttribute("visibility", "visible"); }
     dots.forEach(d => d.remove()); dots.length = 0;
     for (const row of r.rows) if (row.y != null && !bars)
-      dots.push(s("circle", { cx: row.x, cy: row.y, r: 4, style: `fill:var(${row.color});stroke:var(--surface);stroke-width:2` }, f.svg));
+      // 점은 과녁 위에 그려지므로 포인터를 받지 않게 — 받으면 점 위에 선 순간 과녁을 '떠난' 것이 되어 툴팁이 꺼졌다 켜지기를 되풀이
+      dots.push(s("circle", { cx: row.x, cy: row.y, r: 4, style: `fill:var(${row.color});stroke:var(--surface);stroke-width:2;pointer-events:none` }, f.svg));
     if (cx == null) { const b = f.svg.getBoundingClientRect(); cx = b.left + x; cy = b.top + f.m.t; }
     showTip(cx, cy, r.title, r.rows);
   }
@@ -515,6 +523,11 @@ function crosshair(f, times, stepMs, read, bars) {
   hit.addEventListener("pointerdown", e => show(near(e.clientX), e.clientX, e.clientY));
   const clear = () => { line.setAttribute("visibility", "hidden"); if (band) band.setAttribute("visibility", "hidden"); dots.forEach(d => d.remove()); hideTip(); };
   hit.addEventListener("pointerleave", clear);
+  if (onPick) {                                    // 막대를 눌러 고르기(그날 시간별 보기 등)
+    hit.style.cursor = "pointer";
+    hit.addEventListener("click", e => onPick(times[near(e.clientX)]));
+    f.svg.addEventListener("keydown", e => { if (e.key === "Enter") onPick(times[idx]); });
+  }
   f.svg.addEventListener("focus", () => show(idx));
   f.svg.addEventListener("blur", clear);
   f.svg.addEventListener("keydown", e => {
@@ -614,17 +627,36 @@ function drawBoiler(d) {
     `난방 ${d.stg_last.heat_gas} · 온수 ${d.stg_last.hw_gas} ㎥, 버너 ${d.stg_last.heat_h}h/${d.stg_last.hw_h}h`);
   const g = h("div", "grid", null, v);
   const c1 = h("div", "card wide", null, g);
-  h("h3", null, "가스 사용량", c1); h("div", "sub", "계량기 펄스 합 (L / 칸)", c1);
+  h("h3", null, "가스 사용량", c1); h("div", "sub", "계량기 펄스 합 (L / 칸) · 오른쪽은 요금(기본료 빼고, 부가세 포함)", c1);
   const b1 = h("div", "chartbox", null, c1);
-  if (d.gas.length) barChart(b1, { x0: r.from, x1: r.to, step: d.step, height: 190, fmt: x => `${fix(x, 0)} L`, yFmt: x => x,
+  const wonL = d.per_m3 ? x => `${Math.round(x / 1000 * d.per_m3).toLocaleString()}원` : null;   // L → 원(기본료 빼고, 부가세 포함)
+  if (d.gas.length) barChart(b1, { x0: r.from, x1: r.to, step: d.step, height: 190, yFmt: x => x, y2Fmt: wonL,
+    fmt: x => `${fix(x, 0)} L` + (wonL ? ` · ${wonL(x)}` : ""),
     label: "가스 사용량 막대", stack: [{ name: "가스", color: "--s1", pts: d.gas.map(x => [x[0], x[1]]) }] });
   else empty(b1, "이 기간에 가스 펄스가 없습니다.");
   tableDetails(c1, "표로 보기", ["칸", "가스 L", "펄스"], [...d.gas].reverse().map(x => [fmtCell(x[0], d.step), fix(x[1], 0), x[2]]));
+  if (d.water && d.water.length) {                 // 난방수 온도계(허브 플러그인) — 설치돼 있을 때만
+    const cw = h("div", "card wide", null, g);
+    const hasRet = d.water.some(x => x[2] != null), hasSup = d.water.some(x => x[1] != null);
+    h("h3", null, "난방수 온도", cw);
+    h("div", "sub", "보일러 공급관·환수관 겉면 온도 (°C, 칸 평균) — 물보다 조금 낮게 읽힘", cw);
+    const series = [];
+    if (hasSup) series.push({ name: "공급", color: "--s3", pts: d.water.filter(x => x[1] != null).map(x => [x[0], x[1]]) });
+    if (hasRet) series.push({ name: "환수", color: "--s1", pts: d.water.filter(x => x[2] != null).map(x => [x[0], x[2]]) });
+    legend(cw, series.map(sr => ({ name: sr.name, color: sr.color, kind: "line" })));
+    const bw = h("div", "chartbox", null, cw);
+    lineChart(bw, { x0: r.from, x1: r.to, step: d.step, height: 190, fmt: x => fix(x, 1) + "°", yFmt: x => x + "°",
+      label: "난방수 공급·환수 온도", series, y2Same: !!wonL });   // 가스 사용량 그래프(오른쪽에 요금)와 끝을 맞춤
+    tableDetails(cw, "표로 보기", ["칸", "공급 °C", "환수 °C", "차이 °C"], [...d.water].reverse().map(x =>
+      [fmtCell(x[0], d.step), x[1] == null ? "–" : fix(x[1]), x[2] == null ? "–" : fix(x[2]),
+       x[1] == null || x[2] == null ? "–" : fix(x[1] - x[2])]));
+  }
   const c2 = h("div", "card wide", null, g);
   h("h3", null, "연소 시간", c2); h("div", "sub", "보일러 연소 이벤트로 잰 분 / 칸", c2);
   legend(c2, [{ name: "난방 연소", color: "--s1", kind: "rect" }, { name: "온수 연소", color: "--s2", kind: "rect" }]);
   const b2 = h("div", "chartbox", null, c2);
   if (d.burn.length) barChart(b2, { x0: r.from, x1: r.to, step: d.step, height: 190, fmt: x => `${fix(x, 1)}분`, yFmt: x => x,
+    y2Same: !!wonL,
     label: "난방·온수 연소 시간 막대", stack: [{ name: "난방 연소", color: "--s1", pts: d.burn.map(x => [x[0], x[1]]) },
                                                  { name: "온수 연소", color: "--s2", pts: d.burn.map(x => [x[0], x[2]]) }] });
   else empty(b2, "이 기간에 연소가 없습니다.");
@@ -645,6 +677,105 @@ function drawBoiler(d) {
       for (let i = 1; i < 5; i++) h("td", "num", `+${x[i]}`, row);
     }
   }
+}
+
+/* ---------------------------------------------------------------- 가스 요금 */
+// 요금 요소·청구 기간별 요금은 허브가 계산한 것(허브에서 그때그때 받음), 날짜별은 녹음기의 가스 펄스로 센 것.
+function drawTariff(d) {
+  const v = $("#v-tariff"); v.textContent = "";
+  d.hours = d.hours || {}; d.off = d.off || 0;     // 옛 녹음기(시간별·기간 이동 전)가 답해도 그려지게
+  const t = d.tariff || {}, months = t.months || [];
+  if (d.error) h("div", "empty", `허브에 닿지 않아 요금 요소를 받지 못했습니다(${d.error}). 날짜별 사용량만 보입니다.`, v);
+  const p = d.period, pf = p.from.slice(5).replace("-", "/"), pt = p.to.slice(5).replace("-", "/");
+  const endY = +p.to.slice(0, 4), endM = +p.to.slice(5, 7);
+  // 청구 달 옮기기 — 위 기간 줄(‹ 날짜 › 지금)과 같은 모양. › 는 이번 기간에서 막힘
+  const nav = h("div", "filters", null, v);
+  const nr = h("div", "navr", null, nav);
+  const go = k => { st.toff = Math.min(0, st.toff + k); st.tday = null; reload(); };
+  const prev = h("button", "btn", "‹", nr); prev.setAttribute("aria-label", "지난 청구 달"); prev.onclick = () => go(-1);
+  h("span", "rlab", `${endY}년 ${endM}월분 · ${pf} – ${pt}`, nr);
+  const next = h("button", "btn", "›", nr); next.setAttribute("aria-label", "다음 청구 달"); next.onclick = () => go(1);
+  next.disabled = d.off >= 0;
+  const now = h("button", "btn", "지금", nr); now.onclick = () => { st.toff = 0; st.tday = null; reload(); };
+  const cur = d.month;                              // 허브가 센 그 청구 달(없으면 녹음기 기록만)
+  const recM3 = d.days.reduce((a, x) => a + x[1], 0);
+  const tiles = h("div", "tiles", null, v);
+  tile(tiles, d.off === 0 ? "이번 청구 달" : "청구 달", `${endM}월분`, "",
+    `${pf} – ${pt} · 검침일 ${t.billday >= 32 ? "말일" : (t.billday || "–") + "일"}`);
+  if (cur) {
+    tile(tiles, "사용량", fix(cur.m3, 2), "㎥", cur.source === "boiler" ? "보일러 자체 사용량" : "가스 계량기 펄스");
+    tile(tiles, d.off === 0 ? "예상 요금" : "요금", Math.round(cur.won).toLocaleString(), "원",
+      `부가세 포함 · ${cur.final ? "확정" : cur.closed ? "마감" : "지금까지"}`);
+  } else {
+    if (recM3 > 0) tile(tiles, "사용량", fix(recM3, 2), "㎥", "가스 계량기 펄스");   // 허브에 이 달 기록이 없을 때(녹음기의 펄스 합)
+    else tile(tiles, "사용량", "사용량 없음", "", "");
+  }
+  if (d.per_m3) tile(tiles, "㎥ 당 요금", Math.round(d.per_m3).toLocaleString(), "원", `기본료 ${(t.base || 0).toLocaleString()}원 별도`);
+  const g = h("div", "grid", null, v);
+  // 날짜별
+  const c1 = h("div", "card wide", null, g);
+  h("h3", null, "날짜별 사용량", c1);
+  h("div", "sub", "막대를 누르면 그날 시간별이 아래에 나옵니다", c1);
+  const b1 = h("div", "chartbox", null, c1);
+  const day0 = new Date(p.from + "T00:00:00").getTime(), day1 = new Date(p.to + "T00:00:00").getTime() + DAY;
+  const dayPts = d.days.map(x => [new Date(x[0] + "T00:00:00").getTime(), x[1]]);
+  const dayKey = ms => { const x = new Date(ms); return `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, "0")}-${String(x.getDate()).padStart(2, "0")}`; };
+  if (!st.tday || !d.hours[st.tday]) st.tday = d.days.length ? d.days[d.days.length - 1][0] : null;   // 기본: 기록이 있는 마지막 날
+  const per = d.per_m3;
+  const wonM = per ? x => `${Math.round(x * per).toLocaleString()}원` : null;        // ㎥ → 원(오른쪽 눈금)
+  if (dayPts.length) barChart(b1, { x0: day0, x1: day1, step: 86400, height: 190, yFmt: x => x, y2Fmt: wonM,
+    fmt: x => `${fix(x, 2)} ㎥` + (per ? ` · ${Math.round(x * per).toLocaleString()}원` : ""),
+    label: "청구 기간 날짜별 가스 사용량 막대 — 막대를 누르면 그날 시간별", stack: [{ name: "가스", color: "--s1", pts: dayPts }],
+    sel: st.tday ? new Date(st.tday + "T00:00:00").getTime() : null,
+    onPick: tm => { st.tday = dayKey(tm); DRAW.tariff(cache.tariff); } });
+  else empty(b1, "이 기간에 가스 펄스 기록이 없습니다.");
+  tableDetails(c1, "표로 보기", ["날짜", "가스 ㎥", "요금 원"], [...d.days].reverse().map(x =>
+    [x[0].slice(5).replace("-", "/"), fix(x[1], 2), x[2] == null ? "–" : x[2].toLocaleString()]));
+  // 고른 날의 시간별
+  if (st.tday && d.hours[st.tday]) {
+    const hrs = d.hours[st.tday], tot = hrs.reduce((a, x) => a + x, 0);
+    const ch = h("div", "card wide", null, g);
+    h("h3", null, `${st.tday.slice(5).replace("-", "/")} 시간별 사용량`, ch);
+    h("div", "sub", `하루 ${fix(tot, 2)} ㎥${per ? ` · ${Math.round(tot * per).toLocaleString()}원` : ""} (㎥ / 시간, 요금은 기본료 빼고 부가세 포함)`, ch);
+    const bh = h("div", "chartbox", null, ch);
+    const h0 = new Date(st.tday + "T00:00:00").getTime();
+    barChart(bh, { x0: h0, x1: h0 + DAY, step: 3600, height: 180, yFmt: x => x, y2Fmt: wonM,
+      fmt: x => `${fix(x, 2)} ㎥` + (per ? ` · ${Math.round(x * per).toLocaleString()}원` : ""),
+      label: `${st.tday} 시간별 가스 사용량 막대`, stack: [{ name: "가스", color: "--s1", pts: hrs.map((x, i) => [h0 + i * 3600e3, x]).filter(x => x[1] > 0) }] });
+    tableDetails(ch, "표로 보기", ["시각", "가스 ㎥", "요금 원"], hrs.map((x, i) => [`${String(i).padStart(2, "0")}시`, fix(x, 2),
+      per ? Math.round(x * per).toLocaleString() : "–"]).filter((_, i) => hrs[i] > 0));
+  }
+  // 청구 기간별
+  const c2 = h("div", "card wide", null, g);
+  h("h3", null, "청구 기간별 사용량·요금", c2);
+  h("div", "sub", "허브가 검침일 기준으로 모은 달별 값 (부가세 포함)", c2);
+  if (!months.length) empty(c2, "허브에 달별 기록이 아직 없습니다.");
+  else {
+    const top = Math.max(...months.map(m => m.won || 0), 1);
+    const sc = h("div", "scroll", null, c2), tb = h("table", null, null, sc);
+    const tr = h("tr", null, null, h("thead", null, null, tb));
+    ["청구 달", "사용량 ㎥", "요금 원", "", "상태"].forEach((x, i) => h("th", i === 1 || i === 2 ? "num" : null, x, tr));
+    const body = h("tbody", null, null, tb);
+    for (const m of [...months].reverse()) {
+      const row = h("tr", null, null, body);
+      h("td", "t", `${m.year}년 ${m.month}월분`, row);
+      h("td", "num", fix(m.m3, 2), row);
+      h("td", "num", Math.round(m.won || 0).toLocaleString(), row);
+      const bar = h("td", null, null, row), bi = h("i", null, null, bar);
+      bi.style.cssText = `display:block;height:8px;border-radius:4px;background:var(--s1);width:${Math.round((m.won || 0) / top * 120)}px`;
+      h("td", null, m.final ? "확정" : m.closed ? "마감" : "진행 중", row);
+    }
+  }
+  // 요금 요소
+  const c3 = h("div", "card", null, g);
+  h("h3", null, "요금 요소", c3);
+  h("div", "sub", t.mode === "manual" ? "허브 관리 화면에서 직접 넣은 값" : "허브가 지역 요금표에서 받아 온 값", c3);
+  const sc3 = h("div", "scroll", null, c3), tb3 = h("table", null, null, sc3), body3 = h("tbody", null, null, tb3);
+  const fetched = t.fetched ? fmtT(t.fetched * 1000) : "–";
+  [["지역", t.region || "–"], ["사용량 기준", t.basis === "boiler" ? "보일러 누계" : "계량기 펄스"],
+   ["온압 보정계수", t.vcf != null ? fix(t.vcf, 4) : "–"], ["열량", t.heat != null ? `${fix(t.heat, 2)} MJ/㎥` : "–"],
+   ["단가", t.rate != null ? `${fix(t.rate, 4)} 원/MJ` : "–"], ["기본료", t.base != null ? `${t.base.toLocaleString()} 원` : "–"],
+   ["받은 시각", fetched]].forEach(([k, val]) => { const row = h("tr", null, null, body3); h("td", "t", k, row); h("td", "num", val, row); });
 }
 
 /* ---------------------------------------------------------------- 이벤트 */
@@ -704,6 +835,11 @@ function drawHub(d) {
   tile(tiles, "재부팅", `${d.boots.length}`, "번", d.boots.length ? `마지막 ${fmtT(d.boots[d.boots.length - 1][0])}` : "이 기간에 없음");
   tile(tiles, "가장 적은 여유 메모리", heaps.length ? fix(Math.min(...heaps) / 1024, 0) : "–", "KB", "칸마다 최저값 중 최저");
   tile(tiles, "Wi-Fi 신호 평균", rssi.length ? fix(rssi.reduce((a, x) => a + x, 0) / rssi.length, 0) : "–", "dBm");
+  const zr = d.state.map(x => x[3]).filter(x => x != null), zl = d.state.map(x => x[4]).filter(x => x != null);
+  const zj = d.state.map(x => x[5]).filter(x => x != null);
+  if (zr.length || zj.length) tile(tiles, "Zigbee 신호 평균", zr.length ? fix(zr.reduce((a, x) => a + x, 0) / zr.length, 0) : "–", "dBm",
+    `LQI ${zl.length ? fix(zl.reduce((a, x) => a + x, 0) / zl.length, 0) : "–"} · 가입 ${zj.length ? fix(zj.reduce((a, x) => a + x, 0) / zj.length * 100, 0) : "–"}%` +
+    (d.zb_fails ? ` · 가입 실패 ${d.zb_fails}번` : ""));
   const g = h("div", "grid", null, v);
   const c1 = h("div", "card wide", null, g);
   h("h3", null, "응답 없음", c1); h("div", "sub", "기록기가 허브에 물었는데 답이 없던 횟수 / 칸", c1);
@@ -725,6 +861,20 @@ function drawHub(d) {
   if (rssi.length) lineChart(b3, { x0: r.from, x1: r.to, step: d.step, height: 160, fmt: x => `${fix(x, 0)} dBm`, yFmt: x => x,
     label: "Wi-Fi 신호 선", series: [{ name: "신호", color: "--s1", pts: d.state.map(x => [x[0], x[2]]) }] });
   else empty(b3);
+  if (zr.length || zj.length) {                    // Zigbee: 부모(대개 Station)까지의 신호 — 빗금 = 가입 안 된 구간
+    const c5 = h("div", "card", null, g);        // 여유 메모리·Wi-Fi 신호와 한 줄
+    h("h3", null, "Zigbee 신호", c5);
+    const sub = h("div", "sub", "dBm, 부모(Station)까지 칸 평균 · 빗금 = 가입 안 됨", c5);
+    sub.title = "−85 dBm 아래로 내려가면 재가입이 어려울 수 있음(허브의 가입 하한 LQI 40)";
+    const byT = new Map(d.state.map(x => [x[0], x]));
+    const b5 = h("div", "chartbox", null, c5);
+    lineChart(b5, { x0: r.from, x1: r.to, step: d.step, height: 160, fmt: x => `${fix(x, 0)} dBm`, yFmt: x => x,
+      label: "Zigbee 부모 신호 선, 가입 안 된 구간은 빗금",
+      series: [{ name: "부모 신호", color: "--s1", pts: d.state.filter(x => x[3] != null).map(x => [x[0], x[3]]) }],
+      band: { color: "--crit", on: t => { const x = byT.get(t); return x && x[5] != null && x[5] < 0.5; } } });
+    tableDetails(c5, "표로 보기", ["칸", "신호 dBm", "LQI", "가입 %"], [...d.state].reverse().filter(x => x[3] != null || x[5] != null).map(x =>
+      [fmtCell(x[0], d.step), x[3] == null ? "–" : fix(x[3], 0), x[4] == null ? "–" : fix(x[4], 0), x[5] == null ? "–" : Math.round(x[5] * 100)]));
+  }
   if (d.boots.length) {
     const c4 = h("div", "card wide", null, g);
     h("h3", null, "재부팅", c4);
@@ -829,7 +979,7 @@ $("#sReset").onclick = () => {
 };
 
 /* ---------------------------------------------------------------- 불러오기 */
-const DRAW = { rooms: drawRooms, boiler: drawBoiler, hub: drawHub };
+const DRAW = { rooms: drawRooms, boiler: drawBoiler, tariff: drawTariff, hub: drawHub };
 let busy = 0;
 function showErr(e) {
   const v = $(`#v-${st.tab}`); v.textContent = "";
@@ -845,7 +995,7 @@ async function reload() {
     }).catch(() => {});
     if (tab === "settings") await loadSettings();
     else if (tab === "events") await loadEvents(false);
-    else { const d = await api(tab); if (my !== busy) return; cache[tab] = d; DRAW[tab](d); }
+    else { const d = await api(tab, tab === "tariff" ? { off: st.toff } : {}); if (my !== busy) return; cache[tab] = d; DRAW[tab](d); }
   } catch (e) { if (my === busy) showErr(e); }
   if (my === busy) $("#main").classList.remove("loading");
 }
@@ -859,7 +1009,7 @@ function setTab(t) {
   st.tab = TABS.includes(t) ? t : "rooms";
   for (const a of document.querySelectorAll("nav.tabs a")) a.setAttribute("aria-selected", a.dataset.tab === st.tab ? "true" : "false");
   for (const t2 of TABS) $(`#v-${t2}`).hidden = t2 !== st.tab;
-  $(".filters").hidden = st.tab === "settings";
+  $(".filters").hidden = st.tab === "settings" || st.tab === "tariff";   // 요금은 청구 기간 단위(기간 고르기 없음)
   hideTip();
   reload();
 }

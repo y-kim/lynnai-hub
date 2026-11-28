@@ -39,7 +39,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB = os.environ.get("HUB_DB", os.path.join(HERE, "data", "hub.db"))
@@ -108,7 +108,8 @@ WEB_AUTH = _data_file("HUB_WEB_AUTH", "hubweb-auth.json")
 # 와이파이 해제 사유(IEEE 802.11 reason) 중 자주 보는 것
 REASON = {1: "unspecified", 2: "auth_expire", 3: "기기가 떠남", 4: "무활동", 8: "기기가 떠남(assoc)",
           15: "4way 타임아웃", 200: "비콘 끊김", 201: "AP 못찾음", 202: "인증실패", 204: "핸드셰이크 타임아웃"}
-CLOSER = {0: "연결 전 실패", 1: "기기가 닫음", 2: "클라우드가 닫음", 3: "유휴(200초)"}
+CLOSER = {0: "연결 전 실패", 1: "기기가 닫음", 2: "클라우드가 닫음", 3: "유휴(200초)", 4: "동작 모드 바뀜",
+          5: "서버가 로그인 거절", 6: "같은 기기가 다시 붙음"}
 
 
 class Store:
@@ -176,7 +177,8 @@ EV_COLS = ("ts", "boot", "seq", "up_ms", "type", "mac", "a", "b")
 POLL_COLS = ("ts", "ok", "boot", "up_ms", "heap", "heap_min", "err")
 STATE_COLS = ("ts", "up_s", "heap", "heap_min", "rssi", "link_boiler", "link_rooms",
               "b_power", "b_heat", "b_outing", "b_hotwater", "b_preheat", "b_mode", "b_heat_set", "b_hw_set", "b_raw",
-              "room_t", "room_h", "gas_pulses", "gas_l_total", "gas_meter_m3", "gas_flow_lph", "r_raw")
+              "room_t", "room_h", "gas_pulses", "gas_l_total", "gas_meter_m3", "gas_flow_lph", "r_raw",
+              "water_sup", "water_ret", "zb_rssi", "zb_lqi", "zb_joined")
 ZONE_COLS = ("ts", "zone", "name", "cur", "setp", "on_", "heating", "mac", "label", "outing", "reserve", "ivl")
 USAGE_COLS = ("ts", "src", "mac", "heat_gas_m3", "hw_gas_m3", "heat_burn_h", "hw_burn_h")
 TABLES = {"events": EV_COLS, "polls": POLL_COLS, "state": STATE_COLS, "zones": ZONE_COLS, "boiler_usage": USAGE_COLS}
@@ -202,7 +204,7 @@ def schema(pg):
             b_mode text, b_heat_set {I}, b_hw_set {I}, b_raw text,
             room_t {R}, room_h {R},
             gas_pulses {I}, gas_l_total {I}, gas_meter_m3 {R}, gas_flow_lph {I},
-            r_raw text)""",
+            r_raw text, water_sup {R}, water_ret {R}, zb_rssi {I}, zb_lqi {I}, zb_joined {I})""",
         f"""create table if not exists boiler_usage(
             ts {T}, src text, mac text not null default '',
             heat_gas_m3 {I}, hw_gas_m3 {I}, heat_burn_h {I}, hw_burn_h {I}, primary key(ts, mac))""",
@@ -228,6 +230,7 @@ def db(url=None):
         migrate_zones(c)
     c.execute("create index if not exists zones_ts on zones(ts)")
     migrate_usage(c)
+    migrate_state(c)
     c.commit()
     return c
 
@@ -253,6 +256,17 @@ def migrate_usage(c):
         for r in rows:
             c.insert("boiler_usage", USAGE_COLS, (r[0], r[1], mac6(r[2])) + tuple(r[3:]))
         print(f"boiler_usage 를 보일러(mac)별 키로 옮겼습니다({len(rows)}줄)", flush=True)
+
+
+def migrate_state(c):
+    """state 표에 나중에 생긴 칸(난방수 온도계 공급·환수 °C, Zigbee 부모 신호·가입)을 옛 표에도 더한다."""
+    R, I = ("double precision", "bigint") if c.pg else ("real", "integer")
+    have = None if c.pg else [r[1] for r in c.execute("pragma table_info(state)")]
+    for col, typ in (("water_sup", R), ("water_ret", R), ("zb_rssi", I), ("zb_lqi", I), ("zb_joined", I)):
+        if c.pg:
+            c.execute(f"alter table state add column if not exists {col} {typ}")
+        elif col not in have:
+            c.execute(f"alter table state add column {col} {typ}")
 
 
 def migrate_zones(c):
@@ -337,6 +351,8 @@ def poll_state(c):
     ts = (datetime.fromtimestamp(s["time"]) if s.get("time") else now).isoformat(timespec="seconds")
     bo = s.get("boiler") or {}
     rs = s.get("room_sensor") or {}
+    ws = s.get("water") or {}
+    zb = s.get("zigbee") or {}                    # Zigbee: 부모(대개 Station)의 신호 세기·링크 품질, 가입 여부
     g = s.get("gas") or {}
     hub = s.get("hub") or {}
     links = s.get("links") or {}
@@ -348,6 +364,9 @@ def poll_state(c):
         rs.get("temp"), rs.get("hum"),
         g.get("pulses"), g.get("liters_total"), g.get("meter_m3"), g.get("flow_lph"),
         (s.get("rooms") or {}).get("raw"),
+        ws.get("supply"), ws.get("return"),
+        zb.get("parent_rssi") if zb.get("joined") else None, zb.get("parent_lqi") if zb.get("joined") else None,
+        b(zb.get("joined")) if zb else None,
     ), key=("ts",), replace=True)
     # 각방: thermostats[] = 조절기 전부(로컬 + 위성 허브가 올려보낸 원격). 옛 펌웨어는 rooms(첫 조절기)만.
     therms = s.get("thermostats")
@@ -836,9 +855,93 @@ def log_boiler(c, q):
         last = (max(r[0] for r in ls),) + tuple(sum(r[i] for r in ls) for i in range(2, 6))
     meter = c.execute("select ts, gas_meter_m3, gas_pulses from state where gas_pulses is not null and ts<? order by ts desc limit 1",
                       (b,)).fetchone()
-    return {"step": step, "gas": gas, "burn": sorted([k] + v for k, v in burn.items()), "stg": stg,
+    # 난방수 온도계(허브 플러그인 'water'): 칸마다 공급·환수 평균 °C
+    water = [[_key_ms(k), ws, wr] for k, ws, wr in c.execute(
+        f"""select substr(ts,1,{n}) k, avg(water_sup), avg(water_ret) from state
+            where ts>=? and ts<? and (water_sup is not null or water_ret is not null) group by k order by k""", (a, b)).fetchall()]
+    try:
+        per_m3 = per_m3_of(hub_tariff())     # 가스 사용량 그래프의 오른쪽 눈금(요금)
+    except Exception:
+        per_m3 = None
+    return {"step": step, "gas": gas, "burn": sorted([k] + v for k, v in burn.items()), "stg": stg, "water": water,
+            "per_m3": per_m3,
             "stg_last": last and {"ts": last[0], "heat_gas": last[1], "hw_gas": last[2], "heat_h": last[3], "hw_h": last[4]},
             "meter": meter and {"ts": meter[0], "m3": meter[1], "pulses": meter[2]}}
+
+
+def bill_period(billday, today=None, off=0):
+    """청구 기간(검침일 다음 날 ~ 이번 검침일). billday 1~31, 32 = 말일. off = 지금 기간에서 몇 달 앞(-1 = 지난 기간).
+    돌려주는 값 = (시작 date, 끝 date) — 끝 날짜의 달이 '청구 달'(예: 11/09~12/08 = 12월분)"""
+    today = today or datetime.now().date()
+
+    def read_day(y, m):                      # 그 달의 검침일(달이 짧으면 말일)
+        last = (date(y + (m == 12), m % 12 + 1, 1) - timedelta(days=1)).day
+        return date(y, m, last if billday >= 32 else min(billday, last))
+
+    def shift(y, m, k):                      # (y, m) 에서 k 달 옮긴 (y, m)
+        i = y * 12 + (m - 1) + k
+        return i // 12, i % 12 + 1
+
+    end = read_day(today.year, today.month)
+    if today > end:                          # 이번 달 검침일이 지났으면 다음 달 검침일까지
+        end = read_day(*shift(today.year, today.month, 1))
+    if off:
+        end = read_day(*shift(end.year, end.month, off))
+    return read_day(*shift(end.year, end.month, -1)) + timedelta(days=1), end
+
+
+_tariff_cache = [0.0, None]      # [받은 시각, 허브의 tariff] — 보일러 탭이 1분마다 다시 그려도 허브에 자주 묻지 않게
+
+
+def hub_tariff(max_age=600):
+    """허브의 요금 요소(10분 동안 재사용). 닿지 않으면 마지막으로 받은 것(없으면 예외)"""
+    now = time.time()
+    if _tariff_cache[1] is None or now - _tariff_cache[0] > max_age:
+        try:
+            _tariff_cache[1] = fetch("/api/v1/state").get("tariff") or {}
+            _tariff_cache[0] = now
+        except Exception:
+            if _tariff_cache[1] is None:
+                raise
+    return _tariff_cache[1]
+
+
+def per_m3_of(t):
+    """㎥ 당 요금(원, 부가세 포함, 기본료 빼고) — 요소가 없으면 None"""
+    per = (t.get("vcf") or 0) * (t.get("heat") or 0) * (t.get("rate") or 0)
+    return round(per * 1.1, 1) if per else None
+
+
+def log_tariff(c, q):
+    """가스 요금: 허브가 계산한 요금 요소·청구 기간별 사용량·요금(허브에서 그때그때 받음) + 고른 청구 기간(off: 0 = 이번,
+    -1 = 지난 기간 …)의 날짜별·시간별 사용량(녹음기의 가스 펄스)과 그 몫의 예상 요금.
+    요금 = (기본료 + ㎥ × 보정계수 × 열량 × 단가) × 1.1(부가세)."""
+    try:
+        t = hub_tariff(60)                   # 요금 탭은 거의 그때그때(1분)
+        err = None
+    except Exception as e:                   # 허브에 닿지 않아도 녹음기 쪽 날짜별 사용량은 보인다
+        t, err = {}, str(e)
+    billday = int(t.get("billday") or 1)
+    try:
+        off = min(0, max(-36, int(q.get("off") or 0)))
+    except ValueError:
+        off = 0
+    start, end = bill_period(billday, off=off)
+    a = datetime.combine(start, datetime.min.time()).isoformat(timespec="seconds")
+    b = datetime.combine(end + timedelta(days=1), datetime.min.time()).isoformat(timespec="seconds")
+    per = (t.get("vcf") or 0) * (t.get("heat") or 0) * (t.get("rate") or 0)      # 원/㎥(부가세 전)
+    days = []
+    for k, l in c.execute("select substr(ts,1,10) k, sum(b) from events where type='gas_pulse' and ts>=? and ts<? "
+                          "group by k order by k", (a, b)).fetchall():
+        m3 = (l or 0) / 1000
+        days.append([k, round(m3, 2), round(m3 * per * 1.1) if per else None])
+    hours = {}                               # 날짜 → 0~23시 ㎥
+    for k, l in c.execute("select substr(ts,1,13) k, sum(b) from events where type='gas_pulse' and ts>=? and ts<? "
+                          "group by k order by k", (a, b)).fetchall():
+        hours.setdefault(k[:10], [0.0] * 24)[int(k[11:13])] = round((l or 0) / 1000, 3)
+    month = next((m for m in t.get("months") or [] if m.get("year") == end.year and m.get("month") == end.month), None)
+    return {"tariff": t, "error": err, "off": off, "period": {"from": start.isoformat(), "to": end.isoformat()},
+            "month": month, "per_m3": round(per * 1.1, 1) if per else None, "days": days, "hours": hours}
 
 
 def log_hub(c, q):
@@ -846,13 +949,16 @@ def log_hub(c, q):
     n, step = _bucket((int(q["to"]) - int(q["from"])) / 1000)
     polls = [[_key_ms(k), cnt, int(ok or 0)] for k, cnt, ok in c.execute(
         f"select substr(ts,1,{n}) k, count(*), sum(ok) from polls where ts>=? and ts<? group by k order by k", (a, b)).fetchall()]
-    st = [[_key_ms(k), hm, rssi] for k, hm, rssi in c.execute(
-        f"select substr(ts,1,{n}) k, min(heap_min), avg(rssi) from state where ts>=? and ts<? group by k order by k", (a, b)).fetchall()]
+    # [칸, 최저 힙, Wi-Fi 신호, Zigbee 부모 신호, Zigbee LQI, 가입 비율(0~1, Zigbee 를 안 쓰는 허브면 None)]
+    st = [[_key_ms(k), hm, rssi, zr, zl, zj] for k, hm, rssi, zr, zl, zj in c.execute(
+        f"""select substr(ts,1,{n}) k, min(heap_min), avg(rssi), avg(zb_rssi), avg(zb_lqi), avg(zb_joined)
+            from state where ts>=? and ts<? group by k order by k""", (a, b)).fetchall()]
+    zb_fails = c.execute("select count(*) from events where type='zb_join_fail' and ts>=? and ts<?", (a, b)).fetchone()[0]
     boots = [[int(datetime.fromisoformat(ts[:19]).timestamp() * 1000), ev_desc("boot", None, aa, None)] for ts, aa in c.execute(
         "select ts, a from events where type='boot' and ts>=? and ts<? order by ts", (a, b)).fetchall()]
     errs = c.execute("select err, count(*) from polls where ok=0 and ts>=? and ts<? group by err order by 2 desc limit 8",
                      (a, b)).fetchall()
-    return {"step": step, "polls": polls, "state": st, "boots": boots, "errors": errs}
+    return {"step": step, "polls": polls, "state": st, "boots": boots, "errors": errs, "zb_fails": zb_fails}
 
 
 def log_events(c, q):
@@ -874,7 +980,8 @@ def log_events(c, q):
             "more": len(rows) == limit}
 
 
-LOG_API = {"meta": log_meta, "rooms": log_rooms, "boiler": log_boiler, "hub": log_hub, "events": log_events}
+LOG_API = {"meta": log_meta, "rooms": log_rooms, "boiler": log_boiler, "hub": log_hub, "events": log_events,
+           "tariff": log_tariff}
 
 
 # ---------- 로그 브라우저 로그인 ----------
