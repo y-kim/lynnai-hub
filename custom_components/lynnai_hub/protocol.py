@@ -6,7 +6,7 @@ The hub relays the Rinnai devices' cloud link and forwards what it sees:
                 0x02 links    ([kind][mac3]) * n       devices connected right now
                 0x03 room     int16 x2                 temperature, humidity (x100; -32768 = no humidity)
                 0x04 gas      uint32 x5                pulses, meter litres (0xFFFFFFFF = not set), last hour L, last 24 h L, flow L/h
-                0x05 plugins  [enabled][faulty][paused]  bit 1 = room sensor, bit 2 = gas meter
+                0x05 plugins  [enabled][faulty][paused]  bit 1 = room sensor, bit 2 = gas meter, bit 4 = water sensor
                                                          (gas "faulty" = boiler burning but no meter pulses: a warning)
                 0x07 pairs    ([f09 mac3][f06 mac3]) * n   which thermostat belongs to which boiler
                 0x08 forget   [kind][mac3]             device deleted on the hub
@@ -39,12 +39,15 @@ CMD_BOILCFG = 0x0C   # boiler settings: [hot water preheat auto-off, minutes, 0 
 CMD_MODELS = 0x0D    # model codes: ([kind][mac3][code]) * n — picks the temperature tables
 CMD_LABELS = 0x0E    # hub labels: ([kind][mac3][len][utf8 label]) * n — floor label, prefixed to room names (hub v0.9)
 CMD_BILL = 0x0F      # this billing period's gas: [basis 1 meter|2 boiler][litres u32][estimated bill, won u32]; [0] = unknown
+CMD_WATER = 0x10     # heating water sensor (DS18B20 x2): [supply s16][return s16] 1/100 °C, 0x7FFF = that probe missing
 
 KIND_BOILER = 6
 KIND_THERMOSTAT = 9
 
 PLUGIN_ROOM = 1
 PLUGIN_GAS = 2
+PLUGIN_WATER = 4
+WATER_NONE = 0x7FFF
 
 NO_HUMIDITY = -32768
 GAS_UNSET = 0xFFFFFFFF
@@ -245,6 +248,20 @@ class RoomSensorState:
 
 
 @dataclass
+class WaterState:
+    """Heating water temperatures measured on the outside of the boiler's supply and return pipes (°C)."""
+
+    supply: float | None
+    ret: float | None
+
+    @property
+    def delta(self) -> float | None:
+        if self.supply is None or self.ret is None:
+            return None
+        return round(self.supply - self.ret, 1)
+
+
+@dataclass
 class PluginState:
     enabled: int = 0
     faulty: int = 0
@@ -328,6 +345,13 @@ def decode_room(payload: bytes) -> RoomSensorState | None:
         return None
     t100, h100 = struct.unpack_from("<hh", payload)
     return RoomSensorState(round(t100 / 100, 1), None if h100 == NO_HUMIDITY else round(h100 / 100))
+
+
+def decode_water(payload: bytes) -> WaterState | None:
+    if len(payload) < 4:
+        return None
+    s100, r100 = struct.unpack_from("<hh", payload)
+    return WaterState(None if s100 == WATER_NONE else round(s100 / 100, 1), None if r100 == WATER_NONE else round(r100 / 100, 1))
 
 
 def decode_alive(payload: bytes) -> float | None:

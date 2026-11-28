@@ -1,4 +1,4 @@
-"""Sensors wired to the hub (room temperature/humidity, gas meter), the boiler's gas bill and the hub's own status."""
+"""Sensors wired to the hub (room temperature/humidity, gas meter, heating water), the boiler's gas bill and the hub's own status."""
 
 from __future__ import annotations
 
@@ -35,6 +35,27 @@ SENSORS = (
         device_class=SensorDeviceClass.HUMIDITY, native_unit_of_measurement=PERCENTAGE,
         state_class=SensorStateClass.MEASUREMENT,
         value=lambda hub: hub.room.humidity if hub.room else None,
+    ),
+    # Heating water, measured on the outside of the supply/return pipes (a little below the water itself).
+    LynnaiSensorDescription(
+        key="water_supply", plugin="water", bit=p.PLUGIN_WATER,
+        device_class=SensorDeviceClass.TEMPERATURE, native_unit_of_measurement=UnitOfTemperature.CELSIUS,
+        state_class=SensorStateClass.MEASUREMENT, suggested_display_precision=1,
+        value=lambda hub: hub.water.supply if hub.water else None,
+    ),
+    LynnaiSensorDescription(
+        key="water_return", plugin="water", bit=p.PLUGIN_WATER,
+        device_class=SensorDeviceClass.TEMPERATURE, native_unit_of_measurement=UnitOfTemperature.CELSIUS,
+        state_class=SensorStateClass.MEASUREMENT, suggested_display_precision=1,
+        value=lambda hub: hub.water.ret if hub.water else None,
+    ),
+    # A temperature difference, not a temperature: no device class (Home Assistant would convert it like a temperature
+    # and show 13.3 °C as 55.9 °F), so the unit is plain kelvin-sized degrees.
+    LynnaiSensorDescription(
+        key="water_delta", plugin="water", bit=p.PLUGIN_WATER,
+        native_unit_of_measurement=UnitOfTemperature.CELSIUS, state_class=SensorStateClass.MEASUREMENT,
+        suggested_display_precision=1,
+        value=lambda hub: hub.water.delta if hub.water else None,
     ),
     # The meter total feeds Home Assistant's energy dashboard (gas consumption). 'total' with last_reset (not
     # total_increasing): setting the meter reading on the hub jumps the number without gas flowing, and that jump must
@@ -73,10 +94,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: LynnaiConfigEntry, async
     def make():
         out = []
         for d in SENSORS:
-            source = hub.room if d.plugin == "room" else hub.gas
+            source = {"room": hub.room, "gas": hub.gas, "water": hub.water}[d.plugin]
             if source is None:
                 continue
             if d.key == "humidity" and hub.room.humidity is None:    # a sensor without humidity (e.g. MPL3115A2)
+                continue
+            if d.plugin == "water" and d.value(hub) is None:          # one probe only: no other side, no difference
                 continue
             out.append(HubSensor(hass, hub, entry.entry_id, d))
         if hub.mode is not None:

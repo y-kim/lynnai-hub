@@ -184,6 +184,15 @@
       },
       "hub_status": {
         "name": "Status"
+      },
+      "water_supply": {
+        "name": "Supply"
+      },
+      "water_return": {
+        "name": "Return"
+      },
+      "water_delta": {
+        "name": "Supply − return"
       }
     },
     "switch": {

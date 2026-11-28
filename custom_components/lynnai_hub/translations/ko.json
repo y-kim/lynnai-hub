@@ -184,6 +184,15 @@
       },
       "hub_status": {
         "name": "상태"
+      },
+      "water_supply": {
+        "name": "공급"
+      },
+      "water_return": {
+        "name": "환수"
+      },
+      "water_delta": {
+        "name": "공급−환수 차이"
       }
     },
     "switch": {

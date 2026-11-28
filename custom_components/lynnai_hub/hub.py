@@ -39,6 +39,7 @@ class LynnaiHub:
         self.models: dict[tuple[int, str], str] = {}            # (kind, mac) -> model code ("23"), from hub v0.8
         self.labels: dict[str, str] = {}                        # thermostat mac -> hub/floor label ("1층"), from hub v0.9
         self.room: p.RoomSensorState | None = None
+        self.water: p.WaterState | None = None                  # heating water supply/return (hub plugin "water")
         self.gas: p.GasState | None = None
         self.bill: p.BillState | None = None                    # this billing period's gas and estimated bill (hub v1.0)
         self.plugins = p.PluginState()
@@ -117,6 +118,19 @@ class LynnaiHub:
             # a humidity reading that appears later (sensor swapped) needs its entity too
             new = self.room is None or (self.room.humidity is None and room.humidity is not None)
             self.room = room
+        elif cmd == p.CMD_WATER:
+            water = p.decode_water(payload)
+            if water is None:
+                return
+            old = self.water
+            # A probe that does not answer this time keeps its last value (the hub sends 0x7FFF for it). With a single
+            # probe installed (the hub's "order" setting says supply or return) the other side simply never comes.
+            if old:
+                water = p.WaterState(water.supply if water.supply is not None else old.supply,
+                                     water.ret if water.ret is not None else old.ret)
+            # a side seen for the first time (a second probe added) needs its entities
+            new = old is None or (old.supply is None) != (water.supply is None) or (old.ret is None) != (water.ret is None)
+            self.water = water
         elif cmd == p.CMD_GAS:
             new = self.gas is None
             gas = p.decode_gas(payload)

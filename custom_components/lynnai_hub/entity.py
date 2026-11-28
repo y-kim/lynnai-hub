@@ -21,8 +21,10 @@ from .hub import LynnaiHub
 
 # Device names cannot be translated by Home Assistant, so pick by the configured language once.
 _NAMES = {
-    "ko": {"boiler": "보일러", "room": "방{}", "living": "거실", "room_sensor": "온습도계", "gas": "가스 계량기"},
-    "en": {"boiler": "Boiler", "room": "Room {}", "living": "Living room", "room_sensor": "Room sensor", "gas": "Gas meter"},
+    "ko": {"boiler": "보일러", "room": "방{}", "living": "거실", "room_sensor": "온습도계", "gas": "가스 계량기",
+           "water": "난방수 온도"},
+    "en": {"boiler": "Boiler", "room": "Room {}", "living": "Living room", "room_sensor": "Room sensor", "gas": "Gas meter",
+           "water": "Heating water"},
 }
 
 
@@ -154,13 +156,14 @@ class HubModeEntity(HubEntity):
 
 
 class PluginEntity(LynnaiEntity):
-    """A sensor wired to the hub itself (room sensor, gas meter)."""
+    """A sensor wired to the hub itself (room sensor, gas meter, heating water sensor)."""
 
     def __init__(self, hass: HomeAssistant, hub: LynnaiHub, entry_id: str, plugin: str, bit: int, key: str) -> None:
         super().__init__(hub, entry_id, plugin, key)
         self._bit = bit
-        model = "Room sensor" if plugin == "room" else "Gas meter"
-        self._attr_device_info = self._device(_names(hass)["room_sensor" if plugin == "room" else "gas"], model)
+        model, name = {"room": ("Room sensor", "room_sensor"), "water": ("Heating water sensor (DS18B20)", "water")}.get(
+            plugin, ("Gas meter", "gas"))
+        self._attr_device_info = self._device(_names(hass)[name], model)
 
     @property
     def available(self) -> bool:

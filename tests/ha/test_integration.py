@@ -452,3 +452,42 @@ async def test_boiler_model_picks_the_temperature_tables(hass: HomeAssistant, en
     await hass.services.async_call("water_heater", "set_temperature", {"entity_id": hot, "temperature": 37.5}, blocking=True)
     await _settle(hass, lambda: bool(fake_hub.requests))
     assert fake_hub.requests.pop() == f"f06@{BOILER} d1=25,df=5"
+
+
+async def test_heating_water_sensor(hass: HomeAssistant, entry, fake_hub):
+    """Hub plugin "water" (two DS18B20 on the boiler pipes): supply, return and their difference on their own device."""
+    assert hass.states.get("sensor.heating_water_supply") is None          # nothing until the hub sends a reading
+    await fake_hub.push(0x05, bytes([7, 0, 0]))                            # room sensor, gas meter and water sensor on
+    await fake_hub.push(0x10, struct.pack("<hh", 6543, 5212))
+    await _settle(hass, lambda: hass.states.get("sensor.heating_water_supply") is not None)
+    s = hass.states
+    assert s.get("sensor.heating_water_supply").state == "65.4"
+    assert s.get("sensor.heating_water_return").state == "52.1"
+    assert s.get("sensor.heating_water_supply_return").state == "13.3"
+    assert s.get("sensor.heating_water_supply").attributes["unit_of_measurement"] == "°C"
+
+    await fake_hub.push(0x10, struct.pack("<hh", 6000, 0x7FFF))            # the return probe did not answer this time
+    await _settle(hass, lambda: s.get("sensor.heating_water_supply").state == "60.0")
+    assert s.get("sensor.heating_water_return").state == "52.1"            # keeps its last value
+    assert s.get("sensor.heating_water_supply_return").state == "7.9"
+
+    await fake_hub.push(0x05, bytes([7, 4, 0]))                            # no probe answers: the hub's fault bit
+    await _settle(hass, lambda: s.get("sensor.heating_water_supply").state == "unavailable")
+    assert s.get("sensor.room_sensor_temperature").state == "25.3"         # the other plugins are not affected
+    await fake_hub.push(0x05, bytes([7, 0, 0]))
+    await _settle(hass, lambda: s.get("sensor.heating_water_supply").state == "60.0")
+
+
+async def test_heating_water_single_probe(hass: HomeAssistant, entry, fake_hub):
+    """One probe only (set as return on the hub): just that sensor; the others appear once a second probe reports."""
+    await fake_hub.push(0x05, bytes([7, 0, 0]))
+    await fake_hub.push(0x10, struct.pack("<hh", 0x7FFF, 4811))
+    await _settle(hass, lambda: hass.states.get("sensor.heating_water_return") is not None)
+    s = hass.states
+    assert s.get("sensor.heating_water_return").state == "48.1"
+    assert s.get("sensor.heating_water_supply") is None and s.get("sensor.heating_water_supply_return") is None
+    await fake_hub.push(0x10, struct.pack("<hh", 6543, 4811))              # a second probe on the supply pipe
+    await _settle(hass, lambda: s.get("sensor.heating_water_supply") is not None)
+    assert s.get("sensor.heating_water_supply").state == "65.4"
+    await _settle(hass, lambda: s.get("sensor.heating_water_supply_return") is not None)
+    assert s.get("sensor.heating_water_supply_return").state == "17.3"
