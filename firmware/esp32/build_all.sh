@@ -3,7 +3,8 @@
 #
 #   ./build_all.sh                   빌드
 #   ./build_all.sh flash <포트>      빌드하고 굽기(부트로더·파티션 표 포함)
-#   ./build_all.sh release <버전>    빌드하고 릴리즈 이미지 만들기(전체 한 파일 + 앱 + 파티션 표)
+#   ./build_all.sh release <버전>    빌드하고 릴리즈 이미지 만들기(전체 한 파일 + 앱). 파티션 표는 따로 내지 않는다 —
+#                                    full 에 들어 있고, 표가 v0.0 부터 같아서 업데이트에 쓸 일이 없다
 set -e
 cd "$(dirname "$0")"
 if [ "$1" = release ]; then
@@ -25,10 +26,8 @@ release)
     VER=${2:?버전을 주세요}
     (cd build && python -m esptool --chip esp32c6 merge_bin -o "../lynnai-hub-esp32c6-$VER-full.bin" @flash_args)
     cp build/lynnai_hub.bin "lynnai-hub-esp32c6-$VER-app.bin"
-    cp build/partition_table/partition-table.bin "lynnai-hub-esp32c6-$VER-partitions.bin"
-    sha256sum "lynnai-hub-esp32c6-$VER-full.bin" "lynnai-hub-esp32c6-$VER-app.bin" "lynnai-hub-esp32c6-$VER-partitions.bin" \
-        > "lynnai-hub-esp32c6-$VER-SHA256SUMS"
-    echo "만든 파일: lynnai-hub-esp32c6-$VER-full.bin(0x0) · -app.bin(0x20000) · -partitions.bin(0x8000) · -SHA256SUMS"
+    sha256sum "lynnai-hub-esp32c6-$VER-full.bin" "lynnai-hub-esp32c6-$VER-app.bin" > "lynnai-hub-esp32c6-$VER-SHA256SUMS"
+    echo "만든 파일: lynnai-hub-esp32c6-$VER-full.bin(0x0) · -app.bin(0x20000) · -SHA256SUMS"
     echo "릴리즈에 SHA256SUMS 도 같이 올리세요(받은 쪽이 sha256sum -c 로 확인)"
     ;;
 esac
