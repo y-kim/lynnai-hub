@@ -23,7 +23,7 @@ SmartThings ◀─SSDP + TCP──────  NAS(:8484)  LAN Edge 드라이�
 |---|---|---|
 | `hub_proxy.py` | `hub_proxy.c` (원본 Pi `bridge.py`) | :8883 기기 TLS 종단 → 클라우드 재연결 중계(proxy) 또는 직접 응답(standalone) |
 | `upstream.py` | `hub_proxy.c`(`resolve_up`) | 클라우드 주소: `UPSTREAM_IP` 또는 `www.rkiot.net` DNS 조회(답의 주소 전부, TTL 만큼), 연결 |
-| `hub_rinnai.py` | `hub_rinnai.c` + `hub_uplink.c` | 상태 스눕(EPC70)·명령 조립(J07 `sum`=rpc수)·내보내기 |
+| `hub_rinnai.py` | `hub_rinnai.c` + `hub_uplink.c` | 상태 스눕(70 블롭)·명령 조립(J07 `sum`=rpc수)·내보내기 |
 | `hub_lan.py` | `hub_lan.c` | SSDP 찾기 + TCP 8484 통로(hello 토큰, 페어링 창, ping) |
 | `hub_api.py` | `hub_api.c`, `hub_proxy.c`(`/key/server`) | `/api/v1/state`·`/metrics`, 부트스트랩(기기별 저장·단독 응답), 기기 등록 페이지 `/devices`·`/api/v1/devices` |
 | `hub_devices.py` | 버튼 길게(기기 등록 창) | 기기 등록부: 후보(메모리) → 승인(`data/devices.json`), ARP 표로 MAC 판정, `DEVICE_PAIR` 등록 창 |

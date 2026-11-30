@@ -3,7 +3,7 @@ hub_rinnai.py (대응 ESP32: hub_rinnai.c + hub_uplink.c) -- 중계되는 MQTT �
 SmartThings 명령을 기기 쪽 MQTT 로 조립한다. ESP32 펌웨어 hub_rinnai.c + hub_uplink.c 의 파이썬 판.
 
 메시지 번호·형식은 펌웨어 hub_uplink.h 와 같다(LAN 드라이버 core.lua 가 그대로 받는다):
-  허브 → 앱   0x01 상태 [종류 6|9][EPC70 블롭]   0x02 연결 [bit0 보일러, bit1 각방]
+  허브 → 앱   0x01 상태 [종류 6|9][70 상태 블롭]   0x02 연결 [bit0 보일러, bit1 각방]
   앱 → 허브   0x00 명령 "f06 b1=1" / "f09 a0=7,b1=1,d4=10" / "refresh"(여러 개 ";")
 NAS 엔 허브에 꽂는 센서(온습도계·가스)가 없으므로 0x03~0x06 은 쓰지 않는다.
 

@@ -2,7 +2,7 @@
 
 The hub relays the Rinnai devices' cloud link and forwards what it sees:
 
-    hub -> us   0x01 state    [kind 6|9][last 3 MAC bytes][EPC 70 blob]
+    hub -> us   0x01 state    [kind 6|9][last 3 MAC bytes][status blob (70)]
                 0x02 links    ([kind][mac3]) * n       devices connected right now
                 0x03 room     int16 x2                 temperature, humidity (x100; -32768 = no humidity)
                 0x04 gas      uint32 x5                pulses, meter litres (0xFFFFFFFF = not set), last hour L, last 24 h L, flow L/h

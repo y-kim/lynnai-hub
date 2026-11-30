@@ -31,7 +31,7 @@
 #define EXPOSE_GAS_DEV   30
 #define EXPOSE_WATER_DEV 28
 
-/* 온도 조절기의 방 슬롯(화면 순서). stat = EPC70 블롭 안 위치, z = 드라이버 존 번호(숨김 비트 위치) */
+/* 온도 조절기의 방 슬롯(화면 순서). stat = 70 상태 블롭 안 위치, z = 드라이버 존 번호(숨김 비트 위치) */
 typedef struct {
     const char *name;
     uint8_t stat;

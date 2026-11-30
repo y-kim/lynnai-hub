@@ -22,7 +22,7 @@
 /* 플랫폼 → 허브 */
 #define HUB_RK_CMD_REQUEST  0x00    /* 명령 텍스트: "f06 b1=1" / "f09 a0=7,b1=1,d4=10" / "refresh", 여러 개는 ";" */
 /* 허브 → 플랫폼 */
-#define HUB_RK_CMD_STATE    0x01    /* [종류 6|9][MAC끝3바이트][EPC 70 블롭] */
+#define HUB_RK_CMD_STATE    0x01    /* [종류 6|9][MAC끝3바이트][70 상태 블롭] */
 #define HUB_RK_CMD_LINKS    0x02    /* 연결된 기기 목록: ([종류][MAC끝3바이트]) * n. 목록에 없으면 오프라인 */
 #define HUB_RK_CMD_ROOM     0x03    /* 온습도 int16 x2 (°C*100, %*100) */
 #define HUB_RK_CMD_GAS      0x04    /* u32 x6~8 (펄스, 계량기 L|FFFFFFFF, 1시간 L, 24시간 L, 유량 L/h, 1펄스 L — 여섯째는 v0.3 뒤에 추가, 이번 청구 기간 사용량 L, 예상 청구액 원 — 이 둘은 v0.5 뒤에 추가) */

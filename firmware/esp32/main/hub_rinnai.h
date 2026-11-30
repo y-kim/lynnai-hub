@@ -15,7 +15,7 @@
 
 #define HUB_KIND_F06 6      /* 보일러 */
 #define HUB_KIND_F09 9      /* 각방 조절기 */
-#define HUB_BLOB_MAX 64     /* EPC70 상태 블롭 최대 길이 */
+#define HUB_BLOB_MAX 64     /* 70 상태 블롭 최대 길이 */
 
 /* 서버 API 용 기기 한 대 스냅샷(kind + MAC 끝3바이트로 식별) */
 typedef struct {
