@@ -182,6 +182,21 @@ def main():
     core7.command("F06@A1B2C3 D4=1C")
     check(len(sent7) == 1 and b'"d4","data":"1c"' in sent7[0], "d4=1C → 패킷 1개, 값은 1c")
 
+    print("[같은 방 간격] f09 같은 방 명령은 ROOM_GAP_S 씩 띄우고, 다른 방은 바로")
+    hub_rinnai.ROOM_GAP_S = 0.6                      # 시험은 빨리
+    core = hub_rinnai.HubCore(log=lambda *a: None, data_dir=tmp)
+    out = []
+    ln9 = core.link_open(lambda pkt: out.append((time.monotonic(), pkt)))
+    core.on_device_subscribe(ln9, "rinnai/RK/01/RK/f09/03/34:5F:45:D4:E5:F6/set")
+    t0 = time.monotonic()
+    core.command("f09@d4e5f6 a0=2,b1=1;f09@d4e5f6 a0=2,d4=0a;f09@d4e5f6 a0=7,b3=1")
+    check(len(out) == 2 and b'"b1"' in out[0][1] and b'"a0","data":"7"' in out[1][1].replace(b'"id":', b''),
+          "방2 켜기·거실 외출은 바로, 방2 온도는 기다림: %d개" % len(out))
+    wait(0.9)
+    d4 = [t for t, pkt in out if b'"d4"' in pkt]   # (반영 보고가 없어 켜기는 다시 보내질 수 있다 — 그것도 같은 방 간격을 지킴)
+    check(len(d4) == 1 and d4[0] - t0 >= 0.55, "방2 온도는 0.6초 뒤(%s)" % ["%.2f" % (t - t0) for t in d4])
+    hub_rinnai.ROOM_GAP_S = 3.0
+
     print(f"\n== {'실패 %d' % fails if fails else '모두 통과'} ==")
     sys.exit(1 if fails else 0)
 

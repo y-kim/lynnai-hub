@@ -73,6 +73,7 @@ struct hub_link_tap {
     bool pending;                   /* 등록 안 된 기기라 기기로 보지 않는 중(로그 한 번만) */
     bool used;
     bool poll_now;                  /* 단독 모드: 기기가 /get 을 구독하면 곧바로 상태 요청(fa) */
+    uint64_t room_ms[8];            /* f09: 방(a0 1~7)마다 마지막 명령을 써 넣은 때(ROOM_GAP_MS) */
 };
 
 #define MAX_TAPS 3
@@ -173,7 +174,7 @@ static bool mac3_eq(const uint8_t *a, const uint8_t *b) { return !memcmp(a, b, 3
 #define PEND_MAX      12            /* 방 7개 외출(7칸) 직후의 명령도 추적되게 — 칸 하나 약 330바이트라 넉넉히만 */
 #define PEND_WAIT_MS  2500
 #define PEND_TRIES    3
-#define PEND_QUEUE_MS 10000         /* 주입 큐에서 이만큼 못 나가면(연결이 막힘) 포기 */
+#define PEND_QUEUE_MS 30000         /* 주입 큐에서 이만큼 못 나가면(연결이 막힘) 포기 — 같은 방 명령은 3초씩 띄우므로 넉넉히 */
 #define PEND_ANY_MS   300           /* 칸을 모르는 명령: 보낸 지 이만큼 지난 뒤의 보고만 답으로 친다 */
 #define PEND_REVERT_MS 25000        /* 반영이 확인된 뒤에도 이만큼 '되돌림'을 지켜본다(제어기가 ~20초 뒤 원래 값으로 되돌리는 경우) — 지금은 기록만 하고 재전송은 안 한다 */
 #define CHK_MAX       3
@@ -763,6 +764,7 @@ hub_link_tap_t *hub_rinnai_link_open(uint32_t peer_ip)
     if (t) {
         memset(&t->down, 0, sizeof(t->down));
         memset(&t->up, 0, sizeof(t->up));
+        memset(t->room_ms, 0, sizeof(t->room_ms));
         t->down.pkt = malloc(CAP_DOWN);
         t->down.cap = t->down.pkt ? CAP_DOWN : 0;
         t->up.pkt = malloc(CAP_UP);                  /* 클라우드→기기 패킷도 모아 기록한다(없으면 경계만 추적) */
@@ -827,11 +829,44 @@ void hub_rinnai_tap_up(hub_link_tap_t *t, const uint8_t *data, int n)
     }
 }
 
+/* 같은 방(f09 a0)에 명령을 붙여 보내면 제어기가 앞 명령의 결과를 1~2초 뒤 되돌리는 일이 있다(실측: 켜기 + 시간 모드
+ * 11-24 두 번, 켜기 + 설정 온도 12-03 — 다른 방끼리 붙인 외출 명령은 괜찮았다). 그래서 같은 방 명령 사이는 이만큼 띄운다.
+ * 앞 명령의 메아리(보통 1.2~1.9초 뒤)가 온 다음에 다음 명령이 가게. 큐 맨 앞에서 기다리므로 뒤 명령도 함께 기다린다. */
+#define ROOM_GAP_MS 3000
+
+/* f09 방 명령이면 그 방 번호(a0 1~7), 아니면 0. 패킷 안의 {"id":"a0","data":"N"} 을 찾는다. */
+static int cmd_room(const hub_link_tap_t *t, const cmd_t *c)
+{
+    static const char k[] = "{\"id\":\"a0\",\"data\":\"";
+    const int kl = sizeof(k) - 1;
+    if (t->kind != 9) {
+        return 0;
+    }
+    for (int i = 0; i + kl < c->len; i++) {
+        if (c->pkt[i] == '{' && !memcmp(c->pkt + i, k, kl)) {
+            int a = c->pkt[i + kl] - '0';
+            return a >= 1 && a <= 7 ? a : 0;
+        }
+    }
+    return 0;
+}
+
 int hub_rinnai_take_cmd(hub_link_tap_t *t, uint8_t *out, int cap)
 {
     cmd_t *c;
-    if (!t || !t->cmds || !framer_at_boundary(&t->up) || xQueueReceive(t->cmds, &c, 0) != pdTRUE) {
+    if (!t || !t->cmds || !framer_at_boundary(&t->up) || xQueuePeek(t->cmds, &c, 0) != pdTRUE) {
         return 0;
+    }
+    int room = cmd_room(t, c);
+    uint64_t now_ms = hub_trace_now_ms();
+    if (room && t->room_ms[room] && now_ms - t->room_ms[room] < ROOM_GAP_MS) {
+        return 0;                                    /* 같은 방의 앞 명령이 아직 덜 됨 — 다음 바퀴(0.3초)에 다시 */
+    }
+    if (xQueueReceive(t->cmds, &c, 0) != pdTRUE) {   /* 이 큐에서 꺼내는 것은 이 링크 태스크뿐이라 방금 본 그것 */
+        return 0;
+    }
+    if (room) {
+        t->room_ms[room] = now_ms;
     }
     int n = c->len <= cap ? c->len : 0;
     if (n && c->pend >= 0 && s_test_drop) {          /* 시험: 보낸 것으로 치고 버린다(명령이 사라진 경우를 흉내) */

@@ -71,11 +71,15 @@ def build_checks(kind, items):
 
 
 class Pending:
-    def __init__(self, kind, mac3, ln, pkt, checks, key, src):
+    def __init__(self, kind, mac3, ln, pkt, checks, key, src, room=0, delay=0.0):
         self.kind, self.mac3, self.ln, self.pkt, self.checks, self.key, self.src = kind, mac3, ln, pkt, checks, key, src
-        self.tries, self.sent = 1, time.monotonic()
+        self.room = room         # f09 방 번호(a0) — 다시 보낼 때도 같은 방 간격을 지킨다
+        self.tries, self.sent = 1, time.monotonic() + delay   # 실제로 나가는 때(같은 방 간격으로 늦춰졌으면 그만큼 뒤)
         self.ok = 0.0            # 반영이 확인된 때(0 = 아직 확인 전, >0 = 되돌림 감시 중)
 KIND_F06, KIND_F09 = 6, 9
+# 같은 방(f09 a0)에 명령을 붙여 보내면 제어기가 앞 명령의 결과를 1~2초 뒤 되돌리는 일이 있다(실측: 켜기 + 시간 모드 11-24 두 번,
+# 켜기 + 설정 온도 12-03; 다른 방끼리 붙인 외출 명령은 괜찮았다). 같은 방 명령 사이는 이만큼 띄운다(ESP32 ROOM_GAP_MS 와 같다).
+ROOM_GAP_S = 3.0
 HEARTBEAT_S = 300
 POLL_S = 30
 MAX_STATE = 16                 # 상태표 항목 상한(실제는 보일러 + 조절기 몇 대). 넘으면 끊긴 기기의 것부터 버린다
@@ -119,6 +123,7 @@ class Link:
         self.kind = 0
         self.base = ""        # rinnai/RK/01/RK/f06/23/<MAC>
         self.mac3 = b""       # MAC 끝 3바이트 = instance
+        self.room_next = {}   # f09 방(a0) -> 그 방에 다음 명령을 보내도 되는 때(monotonic)
 
 
 class HubCore:
@@ -405,19 +410,46 @@ class HubCore:
         pkt = mqtt_publish(ln.base + "/set", body)
         self.log(f"[core] 명령 → {ln.base}/set {body.decode()}")
         checks, key = build_checks(kind, items)
-        self._send_tracked(ln, pkt, checks, key, "smarthome")
+        room = next((v for k, v in items if k == "a0" and 1 <= v <= 7), 0) if kind == KIND_F09 else 0
+        self._send_tracked(ln, pkt, checks, key, "smarthome", room)
+
+    # ---- 같은 방 명령 간격 ----
+    def _room_delay(self, ln, room):
+        """이 방에 지금 명령을 보내려면 몇 초 기다려야 하나(그만큼 자리를 잡아 둔다). 방 명령이 아니면 0."""
+        if not room:
+            return 0.0
+        now = time.monotonic()
+        with self.lock:
+            at = max(now, ln.room_next.get(room, 0.0))
+            ln.room_next[room] = at + ROOM_GAP_S
+        return at - now
+
+    def _inject_later(self, ln, pkt, delay):
+        if delay <= 0:
+            ln.inject_cb(pkt)
+            return
+
+        def fire():
+            try:
+                ln.inject_cb(pkt)
+            except Exception as e:                      # 그 사이 연결이 닫혔을 수 있다
+                self.log(f"[core] 늦춘 명령을 못 보냄: {e}")
+        t = threading.Timer(delay, fire)
+        t.daemon = True
+        t.start()
 
     # ---- 명령 확인·재전송 ----
-    def _send_tracked(self, ln, pkt, checks, key, src):
+    def _send_tracked(self, ln, pkt, checks, key, src, room=0):
         mac = bytes(ln.mac3)
+        delay = self._room_delay(ln, room)
         with self.lock:
             self.pending = [q for q in self.pending if not (q.kind == ln.kind and q.mac3 == mac and q.key == key)]
             cur = self.state.get((ln.kind, mac))
             already = bool(checks) and cur is not None and all(c(cur) for c in checks)
             if not already:
-                self.pending.append(Pending(ln.kind, mac, ln, pkt, checks, key, src))
+                self.pending.append(Pending(ln.kind, mac, ln, pkt, checks, key, src, room, delay))
                 self.counts["tracked"] += 1
-        ln.inject_cb(pkt)
+        self._inject_later(ln, pkt, delay)
 
     def _pend_report(self, kind, mac, blob):
         """상태 보고가 오면 기다리던 명령이 반영됐는지 / 반영된 뒤 되돌아갔는지 본다."""
@@ -481,7 +513,9 @@ class HubCore:
                     keep.append(q)
             self.pending = keep
         for q in resend:
-            q.ln.inject_cb(q.pkt)
+            d = self._room_delay(q.ln, q.room)
+            q.sent += d
+            self._inject_later(q.ln, q.pkt, d)
 
     def _preheat_tick(self):
         now = time.monotonic()
