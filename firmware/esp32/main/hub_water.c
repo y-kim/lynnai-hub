@@ -8,9 +8,8 @@
  * 공급/환수: 센서마다 고유 주소(ROM)가 있다. 주소 순으로 놓고 '순서' 설정(0 = 작은 주소가 공급, 1 = 큰 주소가 공급)으로
  *       정한다 — 한 프로브를 손으로 쥐어 올라가는 쪽을 보고 맞춘다. 셋 이상이면 앞의 둘만 쓴다.
  *       하나만 달아도 된다: 그때는 '순서' 가 그 하나의 역할(0 = 공급, 1 = 환수) — 없는 쪽은 0x7FFF 로 보내 차이는 안 나온다.
- * 보정: 두 프로브를 같은 곳(같은 물·같은 배관 자리)에 두고 기준 온도를 넣으면 둘 다 그 값이 되게 오프셋을 정한다
- *       (기준 온도계가 없으면 공급 값을 넣어 환수만 맞춘다 — 공급·환수 '차이' 가 정확해진다). 하나만 달았으면 그 하나만
- *       기준 온도계에 맞춘다. NVS "water"/"soff","roff".
+ * 보정: 플러그인 설정의 '공급/환수 온도 보정'(°C, ±, 기본 0)을 읽은 값에 더한다(저장은 1/100 °C, 키 soff·roff).
+ *       예전(v1.3)의 '맞추기' 버튼이 NVS "water"/"soff","roff" 에 둔 값은 hub_plugins 가 처음 한 번 옮겨 온다.
  * 보내기: 간격(기본 10초)마다 읽고, 어느 한쪽이 0.2°C 넘게 바뀌었거나 5분이 지났으면 HUB_RK_CMD_WATER
  *       [공급 s16][환수 s16](1/100 °C, 0x7FFF = 없음). 3번 연달아 아무 센서도 읽히지 않으면 고장(플랫폼 기기 오프라인).
  * 1-Wire 는 Espressif 의 onewire_bus(RMT)·ds18b20 컴포넌트(Apache-2.0). 85.0°C 전원 켬 값·CRC 오류는 버린다.
@@ -25,7 +24,9 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
+#include "esp_rom_sys.h"
 #include "onewire_bus.h"
+#include "onewire_crc.h"
 #include "ds18b20.h"
 
 #include "hub_water.h"
@@ -50,39 +51,13 @@ static bool s_run_on;
 static int s_run_pin = -1, s_every_s = 10, s_order;
 static int16_t s_soff, s_roff;                       /* 보정(1/100 °C) */
 static SemaphoreHandle_t s_mx;                       /* 아래 값들 */
-static int16_t s_raw[2] = { NONE16, NONE16 };        /* 보정 전(공급, 환수) — 보정 동작이 쓴다 */
+static int16_t s_raw[2] = { NONE16, NONE16 };        /* 보정 전(공급, 환수) */
 static int16_t s_val[2] = { NONE16, NONE16 };        /* 보정 뒤 */
 static int64_t s_at_us;
 static uint64_t s_addr[MAX_DEV];
+static int16_t s_all[MAX_DEV] = { NONE16, NONE16, NONE16, NONE16 };   /* 찾은 센서 전부의 보정 전 값(s_addr 순서) */
 static int s_nfound;
 static int s_fails;
-
-static void load_offsets(void)
-{
-    nvs_handle_t h;
-    if (nvs_open(NS, NVS_READONLY, &h) == ESP_OK) {
-        nvs_get_i16(h, "soff", &s_soff);
-        nvs_get_i16(h, "roff", &s_roff);
-        nvs_close(h);
-    }
-}
-
-static bool save_offsets(int16_t so, int16_t ro)
-{
-    nvs_handle_t h;
-    esp_err_t e = nvs_open(NS, NVS_READWRITE, &h);
-    if (e == ESP_OK) {
-        e = nvs_set_i16(h, "soff", so);
-        if (e == ESP_OK) e = nvs_set_i16(h, "roff", ro);
-        if (e == ESP_OK) e = nvs_commit(h);
-        nvs_close(h);
-    }
-    if (e == ESP_OK) {
-        s_soff = so;
-        s_roff = ro;
-    }
-    return e == ESP_OK;
-}
 
 static int cmp_u64(const void *a, const void *b)
 {
@@ -154,6 +129,64 @@ static void free_devs(ds18b20_device_handle_t dev[MAX_DEV], int *n)
     *n = 0;
 }
 
+/* ---------------------------------------------------------------- 진단(계열 가리기)
+ * cpetrich/counterfeit_DS18B20 의 '해 없는' 검사만: ROM 꼴, EEPROM 에서 다시 불러온(0xB8) 스크래치패드(경보 바이트 2·3
+ * 기본값), 한 센서만 변환(0x44)시켜 끝날 때까지 걸린 시간(1ms 간격으로 읽기 비트), 변환 뒤 스크래치패드(예약 바이트
+ * 5·6·7). 문서에 없는 명령(0x68·0x93 등)은 센서를 망가뜨릴 수 있어 보내지 않는다. 판정은 받는 쪽이 한다. */
+typedef struct {
+    uint8_t rom[8];
+    uint8_t sp0[9], sp1[9];      /* 0xB8 뒤 / 변환 뒤 */
+    bool ok0, ok1;               /* CRC 맞음 */
+    int conv_ms;                 /* -1 = 1.5초 안에 안 끝남 */
+} water_diag_t;
+static volatile int s_diag;      /* 0 없음, 1 요청, 2 끝 */
+static water_diag_t s_dg[MAX_DEV];
+static int s_dg_n;
+
+static bool dg_match(onewire_bus_handle_t bus, const uint8_t rom[8], uint8_t cmd)
+{
+    uint8_t tx[10] = { 0x55 };                       /* MATCH ROM + 주소 8 + 명령 */
+    memcpy(tx + 1, rom, 8);
+    tx[9] = cmd;
+    return onewire_bus_reset(bus) == ESP_OK && onewire_bus_write_bytes(bus, tx, sizeof(tx)) == ESP_OK;
+}
+
+static bool dg_read_sp(onewire_bus_handle_t bus, const uint8_t rom[8], uint8_t sp[9])
+{
+    memset(sp, 0, 9);
+    if (!dg_match(bus, rom, 0xBE) || onewire_bus_read_bytes(bus, sp, 9) != ESP_OK) {
+        return false;
+    }
+    return onewire_crc8(0, sp, 8) == sp[8];
+}
+
+static void water_diag_run(onewire_bus_handle_t bus, ds18b20_device_handle_t dev[], const uint64_t addr[], int n)
+{
+    s_dg_n = n;
+    for (int i = 0; i < n; i++) {
+        water_diag_t *d = &s_dg[i];
+        for (int k = 0; k < 8; k++) d->rom[k] = (uint8_t)(addr[i] >> (8 * k));
+        dg_match(bus, d->rom, 0xB8);                 /* RECALL E2: 경보·설정 바이트를 EEPROM 값으로 */
+        vTaskDelay(pdMS_TO_TICKS(20));
+        d->ok0 = dg_read_sp(bus, d->rom, d->sp0);
+        d->conv_ms = -1;
+        if (dg_match(bus, d->rom, 0x44)) {           /* 이 센서만 변환, 끝나면 읽기 비트가 1 */
+            int64_t t0 = esp_timer_get_time();
+            for (;;) {
+                uint8_t b = 0;
+                esp_rom_delay_us(1000);
+                if (onewire_bus_read_bit(bus, &b) == ESP_OK && b) {
+                    d->conv_ms = (int)((esp_timer_get_time() - t0) / 1000);
+                    break;
+                }
+                if (esp_timer_get_time() - t0 > 1500000) break;
+            }
+        }
+        d->ok1 = dg_read_sp(bus, d->rom, d->sp1);
+        ds18b20_set_resolution(dev[i], DS18B20_RESOLUTION_12B);   /* 평소 설정으로 되돌림(RAM 만, EEPROM 은 안 건드림) */
+    }
+}
+
 static void water_task(void *arg)
 {
     uint32_t gen = (uint32_t)(uintptr_t)arg;
@@ -173,6 +206,11 @@ static void water_task(void *arg)
     int16_t sent[2] = { NONE16, NONE16 };
     while (gen == s_gen) {
         int64_t now = esp_timer_get_time();
+        if (s_diag == 1) {
+            if (bus && n) water_diag_run(bus, dev, addr, n);
+            else s_dg_n = 0;
+            s_diag = 2;
+        }
         if (bus && (n < 2 && now >= next_scan)) {
             free_devs(dev, &n);
             n = scan(bus, dev, addr);
@@ -190,12 +228,14 @@ static void water_task(void *arg)
         }
         if (bus && now >= next_read) {
             next_read = now + (int64_t)s_every_s * 1000000;
-            int16_t raw[2] = { NONE16, NONE16 };
+            int16_t raw[2] = { NONE16, NONE16 }, all[MAX_DEV] = { NONE16, NONE16, NONE16, NONE16 };
             bool any = false;
             if (n && ds18b20_trigger_temperature_conversion_for_all(bus) == ESP_OK) {   /* 0.8초 기다린다 */
-                for (int i = 0; i < n && i < 2; i++) {
+                for (int i = 0; i < n; i++) {           /* 전부 읽어 둔다(API 의 temps) — 공급·환수는 앞의 둘 */
                     float t;
                     if (ds18b20_get_temperature(dev[i], &t) == ESP_OK && t > -55 && t < 126) {
+                        all[i] = (int16_t)lroundf(t * 100);
+                        if (i >= 2) continue;
                         int slot = s_order ? 1 - i : i;          /* 순서 0: 작은 주소 = 공급 */
                         if (n == 1) slot = s_order ? 1 : 0;      /* 하나뿐이면 '순서' 가 그 역할(0 공급, 1 환수) */
                         raw[slot] = (int16_t)lroundf(t * 100);
@@ -210,6 +250,7 @@ static void water_task(void *arg)
             xSemaphoreTake(s_mx, portMAX_DELAY);
             memcpy(s_raw, raw, sizeof(raw));
             memcpy(s_val, val, sizeof(val));
+            memcpy(s_all, all, sizeof(all));
             if (any) s_at_us = now;
             xSemaphoreGive(s_mx);
             if (any) {
@@ -320,70 +361,6 @@ static void water_headline(char *out, size_t cap)
              "<span style=\"font-size:16px;font-weight:400\">°C (공급 → 환수)</span>", sv, rv);
 }
 
-static void water_note(char *out, size_t cap)
-{
-    if (s_nfound == 1) {                             /* 하나만: 기준 온도계와 같은 곳에서 그 하나만 맞춘다 */
-        int k = s_order ? 1 : 0;
-        int16_t off = k ? s_roff : s_soff;
-        char now[48] = "";
-        if (off) snprintf(now, sizeof(now), "지금 보정: %s %+.2f°C. ", k ? "환수" : "공급", off / 100.0);
-        snprintf(out, cap, "%s프로브를 기준 온도계와 같은 곳(같은 물)에 두고 기준 온도를 넣으면 그 값으로 맞춥니다.", now);
-        return;
-    }
-    if (s_soff || s_roff) {
-        snprintf(out, cap, "지금 보정: 공급 %+.2f°C · 환수 %+.2f°C. 두 프로브를 같은 곳(같은 물이나 같은 배관 자리)에 두고 "
-                 "기준 온도를 넣으면 둘 다 그 값으로 맞춥니다. 기준 온도계가 없으면 공급 값을 넣으세요(차이가 정확해짐).",
-                 s_soff / 100.0, s_roff / 100.0);
-    } else {
-        snprintf(out, cap, "두 프로브를 같은 곳(같은 물이나 같은 배관 자리)에 두고 기준 온도를 넣으면 둘 다 그 값으로 맞춥니다. "
-                 "기준 온도계가 없으면 지금 공급 값을 넣으세요 — 환수만 맞춰 공급·환수 차이가 정확해집니다.");
-    }
-}
-
-static bool water_calibrate(const char *value, const char *opt, char *msg, size_t msglen)
-{
-    if (opt && !strcmp(opt, "alt")) {                /* 보정 지우기 */
-        if (!save_offsets(0, 0)) {
-            snprintf(msg, msglen, "저장하지 못했습니다");
-            return false;
-        }
-        snprintf(msg, msglen, "보정을 지웠습니다");
-        return true;
-    }
-    char v[24];
-    strlcpy(v, value, sizeof(v));
-    for (char *c = v; *c; c++) {
-        if (*c == ',') *c = '.';
-    }
-    char *end;
-    double ref = strtod(v, &end);
-    if (end == v || *end || !isfinite(ref) || ref < 0 || ref > 100) {
-        snprintf(msg, msglen, "기준 온도를 °C 로 넣어 주세요 (예: 42.5)");
-        return false;
-    }
-    int16_t raw[2];
-    xSemaphoreTake(s_mx, portMAX_DELAY);
-    memcpy(raw, s_raw, sizeof(raw));
-    xSemaphoreGive(s_mx);
-    if (raw[0] == NONE16 && raw[1] == NONE16) {
-        snprintf(msg, msglen, "센서가 읽혀야 맞출 수 있습니다");
-        return false;
-    }
-    int r100 = (int)lround(ref * 100);
-    /* 읽히는 쪽만 맞춘다(하나만 달았으면 그 하나). 안 읽히는 쪽의 보정은 그대로 둔다 */
-    int so = raw[0] == NONE16 ? s_soff : r100 - raw[0], ro = raw[1] == NONE16 ? s_roff : r100 - raw[1];
-    if (abs(so) > 500 || abs(ro) > 500) {
-        snprintf(msg, msglen, "기준과 5°C 넘게 다릅니다 — 프로브를 기준 온도계와 같은 곳에 두었는지 확인하세요");
-        return false;
-    }
-    if (!save_offsets((int16_t)so, (int16_t)ro)) {
-        snprintf(msg, msglen, "저장하지 못했습니다");
-        return false;
-    }
-    snprintf(msg, msglen, "%.2f°C 로 맞췄습니다 — 보정 공급 %+.2f · 환수 %+.2f°C (다음 읽기부터)", ref, so / 100.0, ro / 100.0);
-    return true;
-}
-
 /* ---------------------------------------------------------------- 시작·적용 */
 
 static void water_apply(void)
@@ -392,6 +369,8 @@ static void water_apply(void)
     int pin = hub_plugin_get("water", "pin");
     s_every_s = hub_plugin_get("water", "every");    /* 간격·순서는 라이브로 읽힌다 */
     s_order = hub_plugin_get("water", "order");
+    s_soff = (int16_t)hub_plugin_get("water", "soff");   /* 보정도 라이브로(다음 읽기부터) */
+    s_roff = (int16_t)hub_plugin_get("water", "roff");
     if (want == s_run_on && (!want || pin == s_run_pin)) {
         return;
     }
@@ -411,6 +390,7 @@ static void water_apply(void)
     s_nfound = 0;
     s_at_us = 0;
     s_raw[0] = s_raw[1] = s_val[0] = s_val[1] = NONE16;
+    for (int i = 0; i < MAX_DEV; i++) s_all[i] = NONE16;
     xSemaphoreGive(s_mx);
     if (want) {
         ESP_LOGI(TAG, "난방수 온도계: GPIO%d, %d초마다", pin, s_every_s);
@@ -423,11 +403,8 @@ static void water_apply(void)
 void hub_water_start(void)
 {
     s_mx = xSemaphoreCreateMutex();
-    load_offsets();
     hub_plugin_register_status("water", water_status);
     hub_plugin_register_headline("water", "공급 → 환수", water_headline);
-    hub_plugin_register_action("water", "두 프로브 맞추기(보정)", "기준 온도 °C", water_calibrate);
-    hub_plugin_action_buttons("water", "이 온도로 맞추기", "보정 지우기", water_note);
     water_apply();
 }
 
@@ -456,10 +433,12 @@ bool hub_water_get(float *supply, float *ret, int *age_s)
 void hub_water_info_json(char *out, size_t cap)
 {
     char a[MAX_DEV][24];
+    int16_t t[MAX_DEV];
     int n;
     xSemaphoreTake(s_mx, portMAX_DELAY);
     n = s_nfound;
     for (int i = 0; i < n; i++) addr_text(s_addr[i], a[i], sizeof(a[i]));
+    memcpy(t, s_all, sizeof(t));
     xSemaphoreGive(s_mx);
     int o = snprintf(out, cap, "{\"installed\":%s,\"paused\":%s,\"fault\":%s,\"fails\":%d,\"pin\":%d,\"order\":%d,"
                      "\"offset_supply\":%.2f,\"offset_return\":%.2f,\"found\":[",
@@ -468,7 +447,48 @@ void hub_water_info_json(char *out, size_t cap)
     for (int i = 0; i < n && o < (int)cap; i++) {
         o += snprintf(out + o, cap - (size_t)o, "%s\"%s\"", i ? "," : "", a[i]);
     }
+    if (o < (int)cap) o += snprintf(out + o, cap - (size_t)o, "],\"temps\":[");   /* found 와 같은 순서, 보정 전 °C */
+    for (int i = 0; i < n && o < (int)cap; i++) {
+        if (t[i] == NONE16) o += snprintf(out + o, cap - (size_t)o, "%snull", i ? "," : "");
+        else o += snprintf(out + o, cap - (size_t)o, "%s%.2f", i ? "," : "", t[i] / 100.0);
+    }
     if (o < (int)cap) {
         snprintf(out + o, cap - (size_t)o, "]}");
     }
+}
+
+static void hexs(char *o, const uint8_t *b, int n)
+{
+    for (int i = 0; i < n; i++) sprintf(o + 2 * i, "%02x", b[i]);
+}
+
+bool hub_water_diag_json(char *out, size_t cap)
+{
+    if (!s_run_on || !s_alive) {
+        snprintf(out, cap, "{\"error\":\"난방수 온도계가 돌고 있지 않습니다\"}");
+        return false;
+    }
+    s_diag = 1;
+    for (int i = 0; i < 100 && s_diag != 2; i++) {   /* 센서당 1초 남짓, 넉넉히 10초 */
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    if (s_diag != 2) {
+        s_diag = 0;
+        snprintf(out, cap, "{\"error\":\"시간 안에 끝나지 않음\"}");
+        return false;
+    }
+    s_diag = 0;
+    int o = snprintf(out, cap, "{\"sensors\":[");
+    for (int i = 0; i < s_dg_n && o < (int)cap; i++) {
+        const water_diag_t *d = &s_dg[i];
+        char rom[17], a[19], b[19];
+        hexs(rom, d->rom, 8);
+        hexs(a, d->sp0, 9);
+        hexs(b, d->sp1, 9);
+        o += snprintf(out + o, cap - (size_t)o, "%s{\"rom\":\"%s\",\"sp_recall\":\"%s\",\"crc_recall\":%s,"
+                      "\"conv_ms\":%d,\"sp_after\":\"%s\",\"crc_after\":%s}", i ? "," : "", rom, a,
+                      d->ok0 ? "true" : "false", d->conv_ms, b, d->ok1 ? "true" : "false");
+    }
+    if (o < (int)cap) snprintf(out + o, cap - (size_t)o, "]}");
+    return true;
 }

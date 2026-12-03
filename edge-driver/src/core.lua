@@ -1035,15 +1035,33 @@ local function show_water(parent)
     child:try_update_metadata({ profile = profile })
   end
   mark_online(child)
-  local function temp(x) return { capabilities.temperatureMeasurement.temperature, { value = math.floor(x / 10 + 0.5) / 10, unit = "C" } } end
+  -- 표준 temperatureMeasurement(앱이 기록 그래프를 그려 줌). 집 온도에 안 섞이게 하는 건 프로필 범주(WaterHeater) 몫.
+  local function temp(comp, x)
+    emit_group(child, comp, { { capabilities.temperatureMeasurement.temperature, { value = math.floor(x / 10 + 0.5) / 10, unit = "C" } } })
+  end
   if both then
-    if v[1] ~= WATER_NONE then emit_group(child, "main", { temp(v[1]) }) end
-    if v[2] ~= WATER_NONE then emit_group(child, "ret", { temp(v[2]) }) end
-    if v[1] ~= WATER_NONE and v[2] ~= WATER_NONE then emit_group(child, "diff", { temp(v[1] - v[2]) }) end
+    if v[1] ~= WATER_NONE then temp("main", v[1]) end
+    if v[2] ~= WATER_NONE then temp("ret", v[2]) end
+    if v[1] ~= WATER_NONE and v[2] ~= WATER_NONE then temp("diff", v[1] - v[2]) end
   else
     local one = v[1] ~= WATER_NONE and v[1] or v[2]       -- 하나뿐: 공급이든 환수든 대표 칸에
-    if one ~= WATER_NONE then emit_group(child, "main", { temp(one) }) end
+    if one ~= WATER_NONE then temp("main", one) end
   end
+end
+
+local function on_freeze(parent, b)
+  if #b < 8 then return end
+  local flags, now, min, on_c, set_c, n = string.unpack("<Bi2i2BBB", b)
+  local f = { enabled = flags & 1 ~= 0, freezing = flags & 2 ~= 0, known = flags & 4 ~= 0 and now ~= 0x7FFF,
+              now = now / 100, next = min / 100, on_c = on_c, set_c = set_c, rooms = {} }
+  for i = 0, n - 1 do
+    local p = 9 + i * 5
+    if #b < p + 4 then break end
+    f.rooms[#f.rooms + 1] = { mac = string.format("%02x%02x%02x", b:byte(p + 1, p + 3)), a0 = b:byte(p + 4) }
+  end
+  hub_state(parent).freeze = f
+  for bmac in pairs(hub_state(parent).boilers) do refresh_boiler(parent, bmac) end   -- 방 상태 구역(보이기·글)
+  for tmac in pairs(hub_state(parent).thermos) do refresh_vboiler(parent, tmac) end
 end
 
 local function on_water(parent, b)

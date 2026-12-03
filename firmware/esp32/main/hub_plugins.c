@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <math.h>
 #include "esp_log.h"
 #include "esp_http_server.h"
 #include "nvs.h"
@@ -20,7 +21,11 @@ typedef struct {
     int def, min, max;
     bool pin;               /* GPIO 번호(허용 목록·겹침 검사) */
     const char *opts;       /* 있으면 목록에서 고르기: "이름|이름|…" (값 = 순서, 0부터) */
+    uint8_t dec;            /* 소수 자릿수(0 = 정수). 값은 10^dec 배 정수로 저장(예: 2 → 3.2 를 320 으로), 부호 허용 */
+    const char *legacy;     /* 예전 저장 자리 "ns/key"(i16) — 새 키가 아직 없으면 그 값으로 시작(옮겨 오기) */
 } field_t;
+
+#define MAX_FIELDS 6
 
 typedef struct {
     const char *id;
@@ -28,7 +33,7 @@ typedef struct {
     const char *name;
     const char *help;
     bool def_on;            /* 처음(설정 없음)에 켜져 있는지 */
-    field_t fields[4];
+    field_t fields[MAX_FIELDS];
     int nfields;
 } plugin_t;
 
@@ -58,14 +63,18 @@ static const plugin_t PLUGINS[] = {
         .id = "water", .bit = PLUG_WATER, .name = "난방수 온도계 (DS18B20 공급·환수)", .def_on = false,
         /* 선 연결 표(전원·접지·신호·풀업)는 room_wiring.js 가 데이터 핀 칸 위에 그린다(핀 번호를 따라감) */
         .help = "DS18B20 두 개를 온수 공급 및 환수 금속배관에 서멀패드로 붙이고 클램프로 고정 후 보온재로 감싸세요. "
-                "배관 겉면이라 실제 온도보다 낮게 측정됩니다.",
+                "배관 겉면이라 실제 온도보다 낮게 측정됩니다. 보정 칸의 값(°C)은 읽은 값에 더합니다 — 두 프로브를 같은 "
+                "자리에 묶어 두고 차이를 보아 정하세요.",
         .fields = {
             { "pin", "데이터 핀", 11, 0, 30, true },
             { "every", "재는 간격 (초)", 10, 5, 600, false },
             { "order", "순서 (하나만 달았으면 그 하나의 역할)", 0, 0, 1, false,
               "앞 주소가 공급 · 하나면 공급|앞 주소가 환수 · 하나면 환수" },
+            /* 보정(°C, 읽은 값에 더함). v1.3 의 '맞추기' 버튼이 저장하던 water/soff·roff 를 처음 한 번 옮겨 온다 */
+            { "soff", "공급 온도 보정 (°C, + 또는 −)", 0, -1000, 1000, false, NULL, 2, "water/soff" },
+            { "roff", "환수 온도 보정 (°C, + 또는 −)", 0, -1000, 1000, false, NULL, 2, "water/roff" },
         },
-        .nfields = 3,
+        .nfields = 5,
     },
 };
 #define NPLUG (int)(sizeof(PLUGINS) / sizeof(PLUGINS[0]))
@@ -77,7 +86,7 @@ static const int FREE_PINS[] = { 0, 1, 4, 5, 6, 7, 10, 11, 15, 18, 19, 20, 21, 2
 static bool s_on[NPLUG];
 extern const char room_wiring_js[] asm("_binary_room_wiring_js_start");   /* 온습도계 카드의 연결 안내(고른 센서에 맞춰 그림) */
 static bool s_pz[NPLUG];        /* 멈춤: 설치는 그대로(플랫폼의 기기도 그대로), 센서만 읽지 않는다 */
-static int s_val[NPLUG][4];
+static int s_val[NPLUG][MAX_FIELDS];
 static const char *s_act_label[NPLUG];
 static const char *s_act_hint[NPLUG];
 static hub_plugin_action_fn s_act_fn[NPLUG];
@@ -140,6 +149,27 @@ void hub_plugin_register_status(const char *id, hub_plugin_status_fn fn)
 
 static void nvs_key(char *k, size_t n, const char *id, const char *sub) { snprintf(k, n, "%s.%s", id, sub); }
 
+/* 예전 자리("ns/key", i16)의 값 — 있으면 *v 에 */
+static void legacy_i16(const char *where, int32_t *v)
+{
+    char ns[16];
+    const char *slash = strchr(where, '/');
+    if (!slash || slash - where >= (int)sizeof(ns)) {
+        return;
+    }
+    memcpy(ns, where, slash - where);
+    ns[slash - where] = 0;
+    nvs_handle_t h;
+    if (nvs_open(ns, NVS_READONLY, &h) == ESP_OK) {
+        int16_t x;
+        if (nvs_get_i16(h, slash + 1, &x) == ESP_OK) {
+            *v = x;
+            ESP_LOGI(TAG, "%s 의 예전 값 %d 을 옮겨 옴", where, x);
+        }
+        nvs_close(h);
+    }
+}
+
 void hub_plugins_load(void)
 {
     nvs_handle_t h;
@@ -162,8 +192,8 @@ void hub_plugins_load(void)
         for (int f = 0; f < p->nfields; f++) {
             int32_t v = p->fields[f].def;
             nvs_key(k, sizeof(k), p->id, p->fields[f].key);
-            if (have) {
-                hs_get_i32(h, "plug", k, &v);
+            if ((!have || hs_get_i32(h, "plug", k, &v) != ESP_OK) && p->fields[f].legacy) {
+                legacy_i16(p->fields[f].legacy, &v);
             }
             s_val[i][f] = v;
         }
@@ -228,9 +258,32 @@ uint8_t hub_plugins_mask(void)
 static void cat(char *o, size_t cap, const char *s) { strlcat(o, s, cap); }
 
 /* 설정 칸 하나: 숫자 입력, 또는 고를 것이 정해져 있으면 목록 */
+/* 소수 칸의 값 글자: 320(dec 2) → "3.2", -50 → "-0.5", 0 → "0" */
+static void dec_text(char *b, size_t n, int val, int dec)
+{
+    int sc = 1;
+    for (int i = 0; i < dec; i++) sc *= 10;
+    int a = abs(val), ip = a / sc, fp = a % sc;
+    int len = snprintf(b, n, "%s%d", val < 0 ? "-" : "", ip);
+    if (fp && len < (int)n) {
+        char f[8];
+        snprintf(f, sizeof(f), "%0*d", dec, fp);
+        for (int i = (int)strlen(f) - 1; i > 0 && f[i] == '0'; i--) f[i] = 0;
+        snprintf(b + len, n - (size_t)len, ".%s", f);
+    }
+}
+
 static void field_html(char *o, size_t cap, const field_t *fd, int val)
 {
     char t[256];
+    if (fd->dec) {                                   /* 부호·소수점 숫자(예: 보정 -0.5) — 휴대폰 숫자 자판엔 − 가 없을 수 있어 일반 자판 */
+        char v[16];
+        dec_text(v, sizeof(v), val, fd->dec);
+        snprintf(t, sizeof(t), "<label>%s</label><input name=%s type=text value=\"%s\">",   /* 검증은 서버(form_num) */
+                 fd->label, fd->key, v);
+        cat(o, cap, t);
+        return;
+    }
     if (!fd->opts) {
         snprintf(t, sizeof(t), "<label>%s</label><input name=%s type=text inputmode=numeric pattern=\"[0-9]*\" "
                  "data-min=%d data-max=%d value=%d>",   /* 숫자 전용, 위아래 스피너 없음(min/max 는 서버 검증) */
@@ -389,18 +442,58 @@ static bool pin_free(int pin)
     return false;
 }
 
-static bool form_int(const char *form, const char *key, int *out)
+/* 폼 값(URL 인코딩)을 숫자로. dec > 0 이면 소수·부호 허용("−3,2" 도)하고 10^dec 배 정수로.
+ * 값이 없으면 false(*bad 는 그대로 — 소수 칸은 비우면 0), 숫자가 아니면 false + *bad = true */
+static bool form_num(const char *form, const field_t *fd, int *out, bool *bad)
 {
-    char v[16];
-    if (httpd_query_key_value(form, key, v, sizeof(v)) != ESP_OK || !v[0]) {
+    char raw[40], v[24];
+    if (httpd_query_key_value(form, fd->key, raw, sizeof(raw)) != ESP_OK) {
+        return false;
+    }
+    size_t w = 0;
+    for (const char *r = raw; *r && w + 1 < sizeof(v); r++) {   /* %XX 풀기, 공백('+') 버리기 */
+        if (*r == '+') continue;
+        if (r[0] == '%' && isxdigit((unsigned char)r[1]) && isxdigit((unsigned char)r[2])) {
+            char hx[3] = { r[1], r[2], 0 };
+            v[w++] = (char)strtol(hx, NULL, 16);
+            r += 2;
+        } else {
+            v[w++] = *r;
+        }
+    }
+    v[w] = 0;
+    if (!strncmp(v, "\xe2\x88\x92", 3)) {          /* 유니코드 빼기(−) → '-' */
+        v[0] = '-';
+        memmove(v + 1, v + 3, strlen(v + 3) + 1);
+    }
+    if (!v[0]) {
+        if (fd->dec) {                               /* 소수 칸(보정)을 비우면 0 */
+            *out = 0;
+            return true;
+        }
         return false;
     }
     char *end;
-    long n = strtol(v, &end, 10);
-    if (*end) {
+    if (!fd->dec) {
+        long n = strtol(v, &end, 10);
+        if (*end) {
+            *bad = true;
+            return false;
+        }
+        *out = (int)n;
+        return true;
+    }
+    for (char *c = v; *c; c++) {
+        if (*c == ',') *c = '.';
+    }
+    double d = strtod(v, &end);
+    if (*end || end == v || !isfinite(d) || fabs(d) > 1e6) {
+        *bad = true;
         return false;
     }
-    *out = (int)n;
+    double sc = 1;
+    for (int i = 0; i < fd->dec; i++) sc *= 10;
+    *out = (int)lround(d * sc);
     return true;
 }
 
@@ -441,20 +534,27 @@ bool hub_plugins_apply(const char *form, char *err, size_t errlen)
         return true;
     }
     bool on = strcmp(op, "del") != 0;
-    int vals[4];
-    bool typed[4] = { false };                       /* 폼에서 사람이 넣은 값인가(아니면 기본값·저장값) */
-    int moved_from[4] = { -1, -1, -1, -1 }, moved_owner[4] = { -1, -1, -1, -1 };   /* 비어 있는 핀으로 바꿨으면 원래 핀·쓰던 플러그인 */
+    int vals[MAX_FIELDS];
+    bool typed[MAX_FIELDS] = { false };              /* 폼에서 사람이 넣은 값인가(아니면 기본값·저장값) */
+    int moved_from[MAX_FIELDS], moved_owner[MAX_FIELDS];   /* 비어 있는 핀으로 바꿨으면 원래 핀·쓰던 플러그인 */
+    for (int f = 0; f < MAX_FIELDS; f++) {
+        moved_from[f] = moved_owner[f] = -1;
+    }
     memcpy(vals, s_val[idx], sizeof(vals));
     if (on) {
         for (int f = 0; f < p->nfields; f++) {
             const field_t *fd = &p->fields[f];
             int v;
-            typed[f] = form_int(form, fd->key, &v);
+            bool bad = false;
+            typed[f] = form_num(form, fd, &v, &bad);
             if (!typed[f]) {
                 v = vals[f];                         /* 목록에서 '추가'는 폼에 필드가 없으니 기본값(저장값) 사용 */
             }
-            if (v < fd->min || v > fd->max) {
-                snprintf(err, errlen, "%s: %d~%d 사이 숫자", fd->label, fd->min, fd->max);
+            if (bad || v < fd->min || v > fd->max) {
+                char lo[16], hi[16];
+                dec_text(lo, sizeof(lo), fd->min, fd->dec);
+                dec_text(hi, sizeof(hi), fd->max, fd->dec);
+                snprintf(err, errlen, "%s: %s~%s 사이 숫자", fd->label, lo, hi);
                 return false;
             }
             if (fd->pin && !pin_free(v)) {

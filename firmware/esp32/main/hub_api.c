@@ -500,9 +500,11 @@ static esp_err_t state_get(httpd_req_t *req)
         } else {
             CHUNK("\"water\":null,");
         }
-        char wi[240];
+        char wi[320];                               /* 센서 4개 + temps 면 300 B 가까이 */
         hub_water_info_json(wi, sizeof(wi));
-        CHUNK("\"water_plugin\":%s,", wi);
+        httpd_resp_sendstr_chunk(req, "\"water_plugin\":");   /* line(256 B)보다 길 수 있어 따로 */
+        httpd_resp_sendstr_chunk(req, wi);
+        httpd_resp_sendstr_chunk(req, ",");
     }
 
     gas_view_t g;
@@ -837,8 +839,27 @@ static esp_err_t zbscan_get(httpd_req_t *req)
     return hub_bbox_scan_http(req);
 }
 
+/* GET /api/v1/waterdiag — 난방수 온도계 센서의 계열 가리기 진단(hub_water). 센서에 명령을 보내므로 디버그 키·관리자만 */
+static esp_err_t waterdiag_get(httpd_req_t *req)
+{
+    if (!admin_or_dbg(req)) {
+        return ESP_OK;
+    }
+    char *buf = malloc(1024);                        /* 핸들러 스택 말고 힙에 */
+    if (!buf) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no mem");
+    }
+    hub_water_diag_json(buf, 1024);
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t e = httpd_resp_sendstr(req, buf);
+    free(buf);
+    return e;
+}
+
 void hub_api_register(httpd_handle_t srv)
 {
+    const httpd_uri_t wd = { .uri = "/api/v1/waterdiag", .method = HTTP_GET, .handler = waterdiag_get };
+    httpd_register_uri_handler(srv, &wd);
     const httpd_uri_t zs = { .uri = "/api/v1/zbscan", .method = HTTP_GET, .handler = zbscan_get };
     const httpd_uri_t rt = { .uri = "/api/v1/roomtest", .method = HTTP_GET, .handler = roomtest_get };
     httpd_register_uri_handler(srv, &rt);
