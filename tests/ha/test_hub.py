@@ -49,3 +49,76 @@ def test_plugins_all_off_is_known():
     assert not hub.plugins_seen
     hub.handle_message(p.CMD_PLUGINS, bytes([0]))
     assert hub.plugins_seen and hub.plugins.enabled == 0
+
+
+def _rooms(z1: tuple[int, int], z2: tuple[int, int], living: tuple[int, int]) -> bytes:
+    """Thermostat blob: (stat, current temperature) for room 1, room 2 and the living room."""
+    b = bytearray(54)
+    for stat, (st, cur) in ((0, z1), (7, z2), (42, living)):
+        b[stat], b[stat + 3], b[stat + 4] = st, cur, 23
+    return bytes([9]) + bytes.fromhex("d4e5f6") + bytes(b)
+
+
+def test_rooms_heating_is_about_the_rooms_not_the_boiler_switch():
+    hub = LynnaiHub("X")
+    hub.connected = True
+    hub.handle_message(p.CMD_STATE, bytes([6]) + bytes.fromhex("a1b2c3") + bytes.fromhex(F06_ON))   # boiler heating on
+    hub.handle_message(p.CMD_STATE, _rooms((0x81, 20), (0x81, 21), (0x81, 22)))
+    assert hub.heating_rooms("a1b2c3") == []                                   # every room off
+    hub.handle_message(p.CMD_STATE, _rooms((0x83, 20), (0x81, 21), (0x83, 22)))
+    assert hub.heating_rooms("a1b2c3") == [("d4e5f6", "z1"), ("d4e5f6", "z3")]
+    hub.handle_message(p.CMD_STATE, _rooms((0x83 | 0x10, 20), (0x83 | 0x04, 21), (0x83 | 0x08, 22)))
+    assert hub.heating_rooms("a1b2c3") == []                                   # away, time mode, reserved
+
+
+def test_cold_rooms_with_limit_and_hysteresis():
+    hub = LynnaiHub("X")
+    hub.connected = True
+    hub.handle_message(p.CMD_STATE, bytes([6]) + bytes.fromhex("a1b2c3") + bytes.fromhex(F06_ON))
+    hub.handle_message(p.CMD_STATE, _rooms((0x81, 9), (0x83 | 0x04, 8), (0x81 | 0x10, 7)))
+    assert hub.cold_rooms("a1b2c3") == [("d4e5f6", "z1")]                      # time mode and away keep a room safe
+    hub.handle_message(p.CMD_STATE, _rooms((0x83, 10), (0x81, 21), (0x81, 22)))
+    assert hub.cold_rooms("a1b2c3") == [("d4e5f6", "z1")]                      # heating but still at the limit
+    hub.handle_message(p.CMD_STATE, _rooms((0x83, 11), (0x81, 21), (0x81, 22)))
+    assert hub.cold_rooms("a1b2c3") == []                                      # 1 °C above the limit
+    hub.set_cold_limit("a1b2c3", 15)
+    assert hub.cold_rooms("a1b2c3") == [("d4e5f6", "z1")]
+    hub.handle_message(p.CMD_STATE, _rooms((0x81 | 0x10, 11), (0x81, 21), (0x81, 22)))
+    assert hub.cold_rooms("a1b2c3") == []
+
+
+def _freeze(flags: int, now: int, low: int, rooms: list[tuple[str, int]]) -> bytes:
+    b = struct.pack("<BhhBBB", flags, now, low, 5, 10, len(rooms))
+    return b + b"".join(bytes([9]) + bytes.fromhex(mac) + bytes([a0]) for mac, a0 in rooms)
+
+
+def test_freeze_frame():
+    hub = LynnaiHub("X")
+    hub.handle_message(p.CMD_FREEZE, _freeze(1 | 2 | 4, -120, -650, [("d4e5f6", 7), ("d4e5f6", 1)]))
+    f = hub.freeze
+    assert f.enabled and f.freezing and f.outdoor == -1.2 and f.outdoor_1h == -6.5 and (f.act_c, f.protect_c) == (5, 10)
+    assert hub.freeze_rooms() == [("d4e5f6", "z3"), ("d4e5f6", "z1")]                 # a0 7 = living room
+    hub.handle_message(p.CMD_FREEZE, _freeze(1 | 2, 0x7FFF, 0x7FFF, []))
+    assert hub.freeze.outdoor is None and hub.freeze.outdoor_1h is None and hub.freeze_rooms() == []
+    assert p.decode_freeze(b"\x01") is None                                           # too short
+
+
+def test_cold_rooms_outdoor_condition():
+    hub = LynnaiHub("X")
+    hub.connected = True
+    hub.handle_message(p.CMD_STATE, bytes([6]) + bytes.fromhex("a1b2c3") + bytes.fromhex(F06_ON))
+    hub.handle_message(p.CMD_STATE, _rooms((0x81, 9), (0x81, 21), (0x81, 22)))
+    assert hub.cold_rooms("a1b2c3") == [("d4e5f6", "z1")]                      # default 30 °C: whatever the weather
+    hub.set_cold_outdoor("a1b2c3", 0)
+    hub.handle_message(p.CMD_FREEZE, _freeze(4, 760, 650, []))                 # freeze protection off, weather known
+    assert hub.cold_rooms("a1b2c3") == []                                      # 7.6 °C now and 6.5 °C in an hour > 0 °C
+    hub.handle_message(p.CMD_FREEZE, _freeze(4, -50, -50, []))
+    assert hub.cold_rooms("a1b2c3") == [("d4e5f6", "z1")]
+    hub.handle_message(p.CMD_FREEZE, _freeze(4, 50, 50, []))
+    assert hub.cold_rooms("a1b2c3") == [("d4e5f6", "z1")]                      # below the condition + 1 °C
+    hub.handle_message(p.CMD_FREEZE, _freeze(4, 100, 100, []))
+    assert hub.cold_rooms("a1b2c3") == []
+    hub.handle_message(p.CMD_FREEZE, _freeze(4, 150, -20, []))
+    assert hub.cold_rooms("a1b2c3") == [("d4e5f6", "z1")]                      # 1.5 °C now but −0.2 °C in an hour
+    hub.handle_message(p.CMD_FREEZE, _freeze(0, 0x7FFF, 0x7FFF, []))
+    assert hub.cold_rooms("a1b2c3") == [("d4e5f6", "z1")]                      # outdoor unknown: condition ignored

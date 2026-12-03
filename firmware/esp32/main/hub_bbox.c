@@ -27,6 +27,7 @@
 #include "hub_bbox.h"
 #include "esp_heap_caps.h"
 #include "hub_rinnai.h"
+#include "hub_freeze.h"
 #include "hub_proxy.h"
 #include "hub_zigbee.h"
 #include "hub_zb_rinnai.h"
@@ -1084,7 +1085,7 @@ esp_err_t hub_bbox_http(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "text/plain; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    char q[64] = "", part[8] = "", v[8] = "";
+    char q[96] = "", part[8] = "", v[24] = "";
     if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
         httpd_query_key_value(q, "part", part, sizeof(part));
         if (httpd_query_key_value(q, "zblvl", v, sizeof(v)) == ESP_OK) {
@@ -1104,6 +1105,12 @@ esp_err_t hub_bbox_http(httpd_req_t *req)
         }
         if (httpd_query_key_value(q, "cmddrop", v, sizeof(v)) == ESP_OK) {     /* 시험: 다음 명령 n 개를 기기로 안 보냄(재전송 확인) */
             hub_rinnai_test_drop(atoi(v));
+        }
+        if (httpd_query_key_value(q, "freezetest", v, sizeof(v)) == ESP_OK) {  /* 시험: 동파 방지를 방 하나에(<mac6>-<a0>-<°C>, 0 = 끝) */
+            hub_freeze_test(v);
+        }
+        if (httpd_query_key_value(q, "freezewx", v, sizeof(v)) == ESP_OK) {    /* 시험: 날씨 한 번 받기(<위도>,<경도>, 저장 안 함) */
+            hub_freeze_test_wx(v);
         }
         if (httpd_query_key_value(q, "preoff", v, sizeof(v)) == ESP_OK) {      /* 시험: 온수 예열 자동 끄기를 초 단위로(0 = 설정대로) */
             hub_rinnai_test_preoff(atoi(v));

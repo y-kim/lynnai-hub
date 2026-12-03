@@ -104,6 +104,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: LynnaiConfigEntry, async
             out.append(HubSensor(hass, hub, entry.entry_id, d))
         if hub.mode is not None:
             out.append(HubStatus(hass, hub, entry.entry_id))
+        if hub.freeze is not None:
+            out += [Outdoor(hub, entry.entry_id, key) for key in ("outdoor_temperature", "outdoor_1h_temperature")]
         if hub.chip_temp is not None:
             out.append(HubTemperature(hub, entry.entry_id))
         if hub.bill is not None:
@@ -255,3 +257,29 @@ class HubTemperature(HubEntity, SensorEntity):
     @property
     def native_value(self) -> float | None:
         return self.hub.chip_temp
+
+
+class Outdoor(HubEntity, SensorEntity):
+    """Outdoor temperature the hub fetches (Open-Meteo, every 15 minutes, whenever a location is set on its freeze
+    protection card): now, and the forecast for 1 hour from now. The lower of the two decides freezing and the
+    low-temperature warning's outdoor condition."""
+
+    _attr_device_class = SensorDeviceClass.TEMPERATURE
+    _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_suggested_display_precision = 1
+
+    def __init__(self, hub: LynnaiHub, entry_id: str, key: str) -> None:
+        super().__init__(hub, entry_id, key)
+        self._next = key == "outdoor_1h_temperature"
+
+    @property
+    def available(self) -> bool:
+        return self.hub.connected and self.native_value is not None
+
+    @property
+    def native_value(self) -> float | None:
+        f = self.hub.freeze
+        if f is None:
+            return None
+        return f.outdoor_1h if self._next else f.outdoor

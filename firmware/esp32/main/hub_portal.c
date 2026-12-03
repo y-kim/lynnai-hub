@@ -28,6 +28,7 @@
 #include "hub_proxy.h"
 #include "hub_crypt.h"
 #include "hub_tariff.h"
+#include "hub_freeze.h"
 #include "hub_ota.h"
 #include "hub_dbgkey.h"
 #include "hub_devs.h"
@@ -530,6 +531,7 @@ static esp_err_t admin_page(httpd_req_t *req, const char *msg, bool ok)
     if (hub_plugin_enabled("gas") || hub_rinnai_has_boiler(NULL)) {   /* 셀 것(계량기·보일러 누계)이 없으면 요금 카드도 숨긴다 */
         hub_tariff_render(b, cap); FLUSH();    /* 가스 요금(사용량 기준·자동/수동 + 월별 그래프) */
     }
+    hub_freeze_render(b, cap); FLUSH();    /* 동파 방지(바깥 영하 + 방 온도) */
     hub_upstream_render(b, cap); FLUSH();  /* 멀티 허브(중심/위성) + 이 허브 라벨 — 플러그인 아래로 */
     hub_crypt_render(b, cap); FLUSH();     /* 저장 데이터 암호화 */
     hub_ota_render(b, cap); FLUSH();       /* 시스템: 펌웨어 OTA · 재부팅 · Zigbee 상태 */
@@ -933,6 +935,21 @@ static esp_err_t transport_post(httpd_req_t *req)
     return admin_page(req, ok ? msg : "잘못된 요청", ok);
 }
 
+static esp_err_t freeze_post(httpd_req_t *req)
+{
+    log_req(req);
+    if (!authed(req)) {
+        return login_page(req, "로그인이 필요합니다");
+    }
+    char *body = malloc(1024), msg[128] = "";
+    if (!body) {
+        return admin_page(req, "허브 메모리 부족", false);
+    }
+    bool ok = read_body(req, body, 1024) >= 0 && hub_freeze_apply(body, msg, sizeof(msg));
+    free(body);
+    return admin_page(req, msg[0] ? msg : (ok ? "저장" : "잘못된 요청"), ok);
+}
+
 static esp_err_t upstream_post(httpd_req_t *req)
 {
     log_req(req);
@@ -1322,7 +1339,9 @@ esp_err_t hub_portal_start(hub_state_t *st)
     const httpd_uri_t trns = { .uri = "/admin/transport", .method = HTTP_POST, .handler = transport_post };
     httpd_register_uri_handler(srv, &trns);
     const httpd_uri_t upst = { .uri = "/admin/upstream", .method = HTTP_POST, .handler = upstream_post };
+    const httpd_uri_t frz = { .uri = "/admin/freeze", .method = HTTP_POST, .handler = freeze_post };
     httpd_register_uri_handler(srv, &upst);
+    httpd_register_uri_handler(srv, &frz);
     const httpd_uri_t mode = { .uri = "/admin/mode", .method = HTTP_POST, .handler = mode_post };
     httpd_register_uri_handler(srv, &mode);
     const httpd_uri_t boil = { .uri = "/admin/boiler", .method = HTTP_POST, .handler = boiler_post };

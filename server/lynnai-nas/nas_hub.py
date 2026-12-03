@@ -26,6 +26,7 @@ import threading
 
 import hub_proxy
 from hub_rinnai import HubCore
+from hub_freeze import Freeze
 from hub_lan import LanUplink
 import hub_api
 import hub_devices
@@ -118,7 +119,9 @@ def main():
                    data_dir=DATA)                                           # 온수 예열 자동 끄기 설정(boiler.json)
     send_mode = lambda: core.emit(0x0B, hub_proxy.mode_payload())           # HUB_RK_CMD_MODE
     hub_proxy.ON_MODE = send_mode                                           # 폴백에 들어가거나 나올 때
-    core.on_resend = send_mode                                              # 스마트홈이 붙거나 새로고침할 때
+    core.freeze = Freeze(core, DATA, log=lambda *a: log(*a))                # 동파 방지(FREEZE=1 일 때만 판단·명령, 상태는 늘 알림)
+    core.on_resend = lambda: (send_mode(), core.freeze.send(force=True))   # 스마트홈이 붙거나 새로고침할 때
+    core.freeze.start()
     core.hub_request = hub_proxy.request                                    # "hub fallback=0|1" 등
 
     # LAN 통로(SmartThings)

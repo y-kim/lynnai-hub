@@ -23,6 +23,7 @@ local CMD_ALIVE = 0x0a
 local CMD_MODELS = 0x0d   -- 모델코드: ([종류][MAC끝3][모델코드 1바이트]) * n — 온수·난방수 온도 표를 고른다(허브 v0.8~)
 local CMD_LABELS = 0x0e   -- 허브 라벨: ([종류][MAC끝3][len][UTF-8 라벨]) * n — 그 기기를 품은 허브 라벨("1층"/"2층"). 방 이름 앞에 붙인다(허브 v0.9~)
 local CMD_WATER = 0x10    -- 난방수 온도계: [공급 s16][환수 s16] 1/100 °C, 0x7FFF = 그 센서 없음(허브 플러그인 'water', DS18B20)
+local CMD_FREEZE = 0x11   -- 동파 방지: [비트 1 켜짐 2 영하 4 바깥 앎][바깥 지금 s16][바깥 1시간 뒤 s16](1/100 °C, 0x7FFF 모름)[개입 °C][보호 °C][n]([9][MAC끝3][a0])*n (허브 v1.4~)
 local CMD_BILL = 0x0f     -- 이번 청구 기간 가스: [기준 1 계량기|2 보일러][사용량 L u32][예상 청구액 원 u32], 모르면 [0] — 보일러 카드의 '가스 요금'(허브 v1.0~)
 local KIND_F06, KIND_F09 = 6, 9
 
@@ -600,6 +601,7 @@ local function auto_boiler(parent, bmac)
 end
 
 local apply_caps                       -- 전방 선언(아래 '보이는 컨트롤' 절에서 정의)
+local room_watch                       -- 전방 선언(방 이름을 쓰므로 zone_label 뒤에서 정의)
 
 local function refresh_boiler(parent, mac)
   local child = parent:get_child_by_parent_assigned_key(bkey(mac))
@@ -646,6 +648,7 @@ local function refresh_boiler(parent, mac)
     emit(child, "gas", bill_cap.costRange({ value = { minimum = 0, maximum = math.floor(top + 0.5) }, unit = "원" }))
     emit(child, "gas", bill_cap.cost({ value = bill.won, unit = "원" }))
   end
+  room_watch(parent, child, "boiler", mac)
   emit_text(child, main_text(m))
 end
 
@@ -726,6 +729,73 @@ local function zone_label(parent, mac, id)
   if lbl and lbl ~= "" then return lbl .. " " .. ZONES[id].label end
   return ZONES[id].label
 end
+-- 방 상태(보일러의 'rooms' 구역, 루틴 알림용 — 드라이버는 휴대폰 알림을 못 보낸다):
+--   · 난방 중인 방: 방 화면에 '난방 N°'로 보이는 방(외출·예약·시간 난방·꺼짐이 아님)이 하나라도 있으면 on.
+--     보일러의 난방 스위치(보일러 난방 비트)와는 다르다 — 방 기준(사용자 정의 2026-12-03).
+--   · 저온 경고: 방 온도가 기준(보일러 설정 coldTemp, 기본 10°C) 이하인데 외출도 시간 난방도 아닌 방.
+--     기준 + 1°C 를 넘어야 풀린다(경계에서 알림이 오락가락하지 않게). 연결이 끊긴 조절기의 방은 셈하지 않는다.
+--     바깥 조건(보일러 설정 coldOutdoor, 기본 30 = 늘): 바깥 온도(허브가 받는 Open-Meteo, CMD 0x11 — 지금과 1시간 뒤 중
+--     낮은 쪽)가 이 값 이하일 때만
+--     경고한다(1°C 더 올라야 꺼짐). 바깥 온도를 모르면(허브에 위치가 없거나 못 받음) 조건 없이 경고한다.
+-- (메인 청크의 지역 변수가 Lua 한도 200 에 가까워 방 상태·동파 방지 것은 한 테이블에 둔다)
+local RW = { watch = capabilities["connectbook02461.roomWatch"], guard = capabilities["connectbook02461.freezeGuard"],
+             cold_def = 10, hyst = 1, cold_on = {}, out_def = 30, gate = {} }   -- cold_on: zkey -> 저온 경고 중, gate: 기기 -> 바깥 조건 맞음
+function RW.c1(v) return (string.format("%.1f", v):gsub("^%-", "−")) end   -- 소수 한 자리, 음수는 긴 빼기표
+-- 동파 방지(허브가 판단·명령, CMD 0x11) → 방 상태 구역의 '동파 방지' 한 줄 + 루틴용 상태
+function RW.freeze_view(parent)
+  local f = hub_state(parent).freeze
+  if not f or not f.enabled then return "off", "꺼짐" end
+  local names = {}
+  for _, r in ipairs(f.rooms) do
+    local id
+    for zid, z in pairs(ZONES) do if z.a0 == r.a0 then id = zid end end
+    names[#names + 1] = id and zone_label(parent, r.mac, id) or ("방 " .. r.a0)
+  end
+  local out = f.known and string.format("바깥 %s°C · 1시간 뒤 %s°C", RW.c1(f.now), RW.c1(f.next)) or "바깥 온도 모름 — 영하로 침"
+  if #names > 0 then return "active", "보호 중: " .. table.concat(names, " · ") .. " · " .. out end
+  if f.freezing then return "ready", string.format("영하 — %d°C 이하면 %d°C 로 보호 · ", f.on_c, f.set_c) .. out end
+  return "idle", "영상 — 쉼 · " .. out
+end
+function room_watch(parent, child, kind, mac)
+  if not child:supports_capability_by_id("connectbook02461.roomWatch", "rooms") then return end
+  local s = hub_state(parent)
+  local m = kind == "boiler" and s.boilers[mac] or nil
+  local limit = tonumber(child.preferences and child.preferences.coldTemp) or RW.cold_def
+  local olim = tonumber(child.preferences and child.preferences.coldOutdoor) or RW.out_def
+  local f = s.freeze
+  local out = f and f.known and math.min(f.now, f.next) or nil
+  local gk = kind .. ":" .. mac
+  local gate = out == nil or olim >= RW.out_def or out <= olim or (RW.gate[gk] and out < olim + RW.hyst) or false
+  RW.gate[gk] = gate
+  local heat, cold = {}, {}
+  for _, tmac in ipairs(thermos_of(parent, kind, mac)) do
+    local zones = s.online["9:" .. tmac] and s.thermos[tmac] or {}
+    for _, id in ipairs(ZONE_ORDER) do
+      local z, k = zones[id], zkey(tmac, id)
+      if not z then
+        RW.cold_on[k] = nil
+      else
+        local name = zone_label(parent, tmac, id)
+        local on = z.on and (not m or (m.power and m.heat))
+        if on and not z.time and not z.outing and not z.reserve then heat[#heat + 1] = name end
+        if not gate or z.current == nil or z.outing or (on and z.time) then RW.cold_on[k] = nil
+        elseif z.current <= limit then RW.cold_on[k] = true
+        elseif z.current >= limit + RW.hyst then RW.cold_on[k] = nil end
+        if RW.cold_on[k] then cold[#cold + 1] = name .. " " .. deg(z.current) end
+      end
+    end
+  end
+  emit(child, "rooms", RW.watch.heating(#heat > 0 and "on" or "off"))
+  emit(child, "rooms", RW.watch.heatingRooms(#heat > 0 and table.concat(heat, " · ") or "없음"))
+  emit(child, "rooms", RW.watch.cold(#cold > 0 and "alert" or "normal"))
+  emit(child, "rooms", RW.watch.coldRooms(#cold > 0 and table.concat(cold, " · ")
+    or (gate and "없음" or string.format("없음 (바깥 %s°C — %s°C 초과라 쉼)", RW.c1(out), olim == math.floor(olim) and string.format("%d", math.floor(olim)) or RW.c1(olim)))))
+  if child:supports_capability_by_id("connectbook02461.freezeGuard", "rooms") then
+    local g, detail = RW.freeze_view(parent)
+    emit(child, "rooms", RW.guard.guard(g))
+    emit(child, "rooms", RW.guard.detail(detail))
+  end
+end
 local function create_zone(parent, mac, id) create_child(parent, zkey(mac, id), zone_label(parent, mac, id), "lynnai-zone", "zone") end
 function create_vboiler(parent, mac) create_child(parent, vbkey(mac), "보일러", "lynnai-boiler", "vboiler") end
 
@@ -749,6 +819,7 @@ function refresh_vboiler(parent, mac)
     emit(child, "hotwater", hw_range(temps_of(parent, "vboiler", mac)))
     emit(child, "hotwater", hw_cap.heatingSetpoint({ value = vb.hw_set, unit = "C" }))
   end
+  room_watch(parent, child, "vboiler", mac)
   emit_text(child, vb and vb.heating and "난방 중" or "대기")
 end
 
@@ -778,6 +849,10 @@ local function wanted_caps(parent, key)
         and { { BIT.preheat, "switch" }, { BIT.preheat, "mode" } } or { { BIT.preheat, "switch" } } },
       -- 가스 요금: 허브가 이번 기간 값을 보내올 때만(계량기도 보일러 누계도 없거나 아직 모르면 숨김). 실보일러만
       { "gas", (kind == "boiler" and hub_state(parent).bill) and { { BIT.boil_bill, "connectbook02461.boilerGasBill" } } or {} },
+      -- 방 상태(난방 중인 방·저온 경고): 방이 붙어 있을 때만, 방 켜기 노출을 따른다
+      { "rooms", #thermos_of(parent, kind, mac) > 0 and { { BIT.room_on, "connectbook02461.roomWatch" },
+        -- 동파 방지: 허브에서 켰을 때만(허브 관리 화면)
+        hub_state(parent).freeze and hub_state(parent).freeze.enabled and { BIT.room_on, "connectbook02461.freezeGuard" } or nil } or {} },
     }
     local out = {}
     for _, c in ipairs(comps) do
@@ -1736,7 +1811,7 @@ end
 local HANDLERS = { [CMD_ALIVE] = on_alive, [CMD_STATE] = on_state, [CMD_LINKS] = on_links, [CMD_ROOM] = on_room, [CMD_GAS] = on_gas, [CMD_WATER] = on_water,
   [CMD_PLUGINS] = on_plugins, [CMD_EXPOSE] = on_expose, [CMD_PAIRS] = on_pairs, [CMD_FORGET] = on_forget,
   [CMD_TARIFF] = on_tariff, [CMD_MODE] = on_mode, [CMD_BOILCFG] = on_boilcfg, [CMD_MODELS] = on_models,
-  [CMD_LABELS] = on_labels, [CMD_BILL] = on_bill }
+  [CMD_LABELS] = on_labels, [CMD_BILL] = on_bill, [CMD_FREEZE] = on_freeze }
 
 function M.info_changed(_, device)
   if not is_child(device) then return end

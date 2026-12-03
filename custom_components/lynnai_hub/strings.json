@@ -47,6 +47,15 @@
       },
       "gas_no_pulse": {
         "name": "No meter pulses"
+      },
+      "rooms_heating": {
+        "name": "Rooms heating"
+      },
+      "rooms_cold": {
+        "name": "Low room temperature"
+      },
+      "freeze_guard": {
+        "name": "Freeze protection"
       }
     },
     "number": {
@@ -58,6 +67,12 @@
       },
       "heating_water_setpoint": {
         "name": "Heating water temperature"
+      },
+      "cold_limit": {
+        "name": "Low temperature warning"
+      },
+      "cold_outdoor": {
+        "name": "Low temperature warning: outdoor at or below"
       }
     },
     "select": {
@@ -193,6 +208,12 @@
       },
       "water_delta": {
         "name": "Supply − return"
+      },
+      "outdoor_temperature": {
+        "name": "Outdoor temperature"
+      },
+      "outdoor_1h_temperature": {
+        "name": "Outdoor in 1 hour"
       }
     },
     "switch": {

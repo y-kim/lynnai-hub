@@ -39,6 +39,8 @@ CMD_BOILCFG = 0x0C   # boiler settings: [hot water preheat auto-off, minutes, 0 
 CMD_MODELS = 0x0D    # model codes: ([kind][mac3][code]) * n — picks the temperature tables
 CMD_LABELS = 0x0E    # hub labels: ([kind][mac3][len][utf8 label]) * n — floor label, prefixed to room names (hub v0.9)
 CMD_BILL = 0x0F      # this billing period's gas: [basis 1 meter|2 boiler][litres u32][estimated bill, won u32]; [0] = unknown
+CMD_FREEZE = 0x11    # freeze protection: [bits 1 on 2 freezing 4 outdoor known][outdoor s16][24 h low s16] 1/100 °C, 0x7FFF
+                     # unknown, [act °C][protect °C][n]([9][mac 3][a0 1-7]) * n rooms being protected (hub v1.4)
 CMD_WATER = 0x10     # heating water sensor (DS18B20 x2): [supply s16][return s16] 1/100 °C, 0x7FFF = that probe missing
 
 KIND_BOILER = 6
@@ -239,6 +241,35 @@ def decode_bill(payload: bytes) -> BillState | None:
         return None
     litres, won = struct.unpack_from("<II", payload, 1)
     return BillState("meter" if payload[0] == 1 else "boiler", round(litres / 1000, 2), won)
+
+
+@dataclass
+class FreezeState:
+    """Freeze protection run by the hub: while it freezes outside (the outdoor temperature now or in 1 hour at or below
+    0 °C, or the weather unknown) a room that drops to `act_c` while off/away/reserved/in time mode is heated
+    to `protect_c` and put back afterwards. `rooms` = (thermostat mac, slot a0 1-7) being protected now."""
+    enabled: bool
+    freezing: bool
+    outdoor: float | None
+    outdoor_1h: float | None        # forecast for 1 hour from now
+    act_c: int
+    protect_c: int
+    rooms: list[tuple[str, int]]
+
+
+def decode_freeze(payload: bytes) -> FreezeState | None:
+    if len(payload) < 8:
+        return None
+    flags, now, low, act, protect, n = struct.unpack_from("<BhhBBB", payload)
+    known = bool(flags & 4) and now != WATER_NONE
+    rooms = []
+    for i in range(n):
+        p = 8 + i * 5
+        if len(payload) < p + 5:
+            break
+        rooms.append((payload[p + 1:p + 4].hex(), payload[p + 4]))
+    return FreezeState(bool(flags & 1), bool(flags & 2), now / 100 if known else None, low / 100 if known else None,
+                       act, protect, rooms)
 
 
 @dataclass

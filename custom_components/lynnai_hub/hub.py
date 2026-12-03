@@ -22,6 +22,11 @@ _LOGGER = logging.getLogger(__name__)
 STANDALONE = "000000"       # a thermostat the user marked as having no boiler on the hub
 
 
+COLD_DEFAULT = 10           # °C: room low-temperature warning, same default as the SmartThings driver's boiler setting
+COLD_HYSTERESIS = 1         # the warning ends only 1 °C above the limit, so it does not flap at the edge
+COLD_OUTDOOR_ANY = 30       # °C: outdoor condition for the warning; this value (the default) means 'whatever the weather'
+
+
 class LynnaiHub:
     """Decoded state of everything behind one hub, kept current from the hub's messages."""
 
@@ -39,6 +44,7 @@ class LynnaiHub:
         self.models: dict[tuple[int, str], str] = {}            # (kind, mac) -> model code ("23"), from hub v0.8
         self.labels: dict[str, str] = {}                        # thermostat mac -> hub/floor label ("1층"), from hub v0.9
         self.room: p.RoomSensorState | None = None
+        self.freeze: p.FreezeState | None = None                # freeze protection run by the hub (hub v1.4)
         self.water: p.WaterState | None = None                  # heating water supply/return (hub plugin "water")
         self.gas: p.GasState | None = None
         self.bill: p.BillState | None = None                    # this billing period's gas and estimated bill (hub v1.0)
@@ -53,6 +59,10 @@ class LynnaiHub:
         self.boiler_mode = p.BOILER_MODE_UNSET                  # set on the hub: heating water / floor-room / not set
         self.reserve_hours: dict[tuple[str, str], int] = {}     # reservation length picked while the reservation was off
         self.time_minutes: dict[tuple[str, str], int] = {}      # time-mode minutes picked while the room was not in time mode
+        self.cold_limit: dict[str, float] = {}                  # boiler mac -> low-temperature warning limit (°C, number entity)
+        self._cold: set[tuple[str, str]] = set()                # (thermostat mac, zone) rooms in low-temperature warning
+        self.cold_outdoor: dict[str, float] = {}                # boiler mac -> warn only when outdoor ≤ this (°C)
+        self._cold_gate: dict[str, bool] = {}                   # boiler mac -> outdoor condition met last time
         self._on_update: Callable[[], None] = lambda: None
         self._on_new: Callable[[], None] = lambda: None
 
@@ -141,6 +151,12 @@ class LynnaiHub:
                 if abs((gas.total_m3 - self.gas.total_m3) - used) > gas.step_l / 1000 + 0.005:
                     self.gas_reset = dt_util.utcnow()
             self.gas = gas or self.gas
+        elif cmd == p.CMD_FREEZE:
+            freeze = p.decode_freeze(payload)
+            if freeze is None or freeze == self.freeze:
+                return
+            new = self.freeze is None
+            self.freeze = freeze
         elif cmd == p.CMD_BILL:
             bill = p.decode_bill(payload)
             if bill == self.bill:
@@ -224,6 +240,65 @@ class LynnaiHub:
         rooms = [self.zones[t][z] for t, z in self.zones_of_boiler(boiler_mac)]
         rooms = [zone for zone in rooms if zone.on or zone.away]
         return bool(rooms) and all(zone.away for zone in rooms)
+
+    def _boiler_heats(self, boiler_mac: str) -> bool:
+        boiler = self.boilers.get(boiler_mac)
+        return boiler is None or (boiler.power and boiler.heat)
+
+    def heating_rooms(self, boiler_mac: str) -> list[tuple[str, str]]:
+        """Rooms that heat to a temperature now: switched on and not away, reserved or in time mode (what the room
+        shows as heating). This is about the rooms, not the boiler's own heating switch; it is meant for an automation
+        such as 'everyone left while a room still heats'."""
+        heats = self._boiler_heats(boiler_mac)
+        return [
+            (tmac, zone_id)
+            for tmac, zone_id in self.zones_of_boiler(boiler_mac)
+            if heats and (zone := self.zones[tmac][zone_id]).on and not (zone.away or zone.reserved or zone.time_mode)
+        ]
+
+    def cold_rooms(self, boiler_mac: str) -> list[tuple[str, str]]:
+        """Rooms at or below the low-temperature limit that are neither away nor in time mode (both keep a room from
+        freezing). A room leaves the warning 1 °C above the limit or when it is set to away or time mode.
+        With an outdoor condition the warning is given only while the outdoor temperature the hub reports is at or
+        below it (it ends 1 °C above); with the outdoor temperature unknown the condition is ignored."""
+        limit = self.cold_limit.get(boiler_mac, COLD_DEFAULT)
+        gate = self.cold_outdoor_met(boiler_mac)
+        heats = self._boiler_heats(boiler_mac)
+        out = []
+        for key in self.zones_of_boiler(boiler_mac):
+            zone = self.zones[key[0]][key[1]]
+            if not gate or zone.away or (heats and zone.on and zone.time_mode):
+                self._cold.discard(key)
+            elif zone.current <= limit:
+                self._cold.add(key)
+            elif zone.current >= limit + COLD_HYSTERESIS:
+                self._cold.discard(key)
+            if key in self._cold:
+                out.append(key)
+        return out
+
+    def freeze_rooms(self) -> list[tuple[str, str]]:
+        """(thermostat mac, zone id) of the rooms the hub is protecting from frost now."""
+        by_a0 = {slot.number: zone_id for zone_id, slot in p.ZONE_SLOTS.items()}
+        return [(mac, by_a0[a0]) for mac, a0 in (self.freeze.rooms if self.freeze else []) if a0 in by_a0]
+
+    def set_cold_limit(self, boiler_mac: str, value: float) -> None:
+        self.cold_limit[boiler_mac] = value
+        self._on_update()
+
+    def cold_outdoor_met(self, boiler_mac: str) -> bool:
+        """Whether the outdoor condition of the low-temperature warning holds (same rule as the SmartThings driver)."""
+        lim = self.cold_outdoor.get(boiler_mac, COLD_OUTDOOR_ANY)
+        f = self.freeze
+        outdoor = min(f.outdoor, f.outdoor_1h) if f and f.outdoor is not None and f.outdoor_1h is not None else None  # lower of now / in 1 h
+        met = (outdoor is None or lim >= COLD_OUTDOOR_ANY or outdoor <= lim
+               or (self._cold_gate.get(boiler_mac, False) and outdoor < lim + COLD_HYSTERESIS))
+        self._cold_gate[boiler_mac] = met
+        return met
+
+    def set_cold_outdoor(self, boiler_mac: str, value: float) -> None:
+        self.cold_outdoor[boiler_mac] = value
+        self._on_update()
 
     # ---- commands ----
 

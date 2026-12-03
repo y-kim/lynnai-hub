@@ -43,6 +43,7 @@
 #include "hub_rinnai.h"
 #include "hub_sensors.h"
 #include "hub_tariff.h"
+#include "hub_freeze.h"
 #include "hub_uplink.h"
 #include "hub_upstream.h"
 #include "hub_lan.h"
@@ -968,6 +969,7 @@ void app_main(void)
     hub_pairs_load();                       /* 보일러↔써머스탯 수동 짝 */
     hub_sensors_start();                    /* 온습도계 + 가스 계량기 */
     hub_tariff_init();                       /* 가스 요금 요소(열량·보정·단가) 중계 → 드라이버 */
+    hub_freeze_init();                       /* 동파 방지(관리 화면에서 켤 때만) — 날씨 조회는 요금과 같은 HTTPS 길 */
     hub_devs_load();                        /* 등록된 린나이 기기 목록(등록 안 된 단말은 기기로 보지 않는다) */
     hub_trace_init();                       /* 기기↔클라우드 메시지 기록(GET /api/v1/trace) */
     hub_rinnai_start();                     /* 중계 MQTT 엿보기 → Zigbee */

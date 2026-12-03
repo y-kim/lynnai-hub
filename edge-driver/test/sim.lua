@@ -62,6 +62,8 @@ local htc = cap("thermostatMode", { "thermostatMode", "supportedThermostatModes"
 cap("connectbook02461.gasBill", { "month", "today", "monthRange", "todayRange" }, {})
 cap("connectbook02461.gasUsed", { "day", "hour", "period", "dayText", "hourText", "periodText" }, {})
 cap("connectbook02461.gasFlowRate", { "flow", "flowText" }, {})
+cap("connectbook02461.roomWatch", { "heating", "heatingRooms", "cold", "coldRooms" }, {})
+cap("connectbook02461.freezeGuard", { "guard", "detail" }, {})
 cap("connectbook02461.gasAlert", { "alert" }, {})
 cap("connectbook02461.gasMeterSignal", { "signal" }, {})
 cap("connectbook02461.boilerGasBill", { "usage", "usageText", "cost", "costRange" }, {})
@@ -90,7 +92,7 @@ local function mk_device(key, label, profile, parent)
   end
   function d:supports_capability_by_id(id, comp)
     -- 프로필에서 optional 이 아닌 것(상태 글자·상태 카드·온도·새로고침 등)은 늘 지원 — 실제 라이브러리와 같게
-    local OPTIONAL = { switch = true, mode = true, thermostatHeatingSetpoint = true, ["connectbook02461.reserveHours"] = true,
+    local OPTIONAL = { switch = true, mode = true, thermostatHeatingSetpoint = true, ["connectbook02461.reserveHours"] = true, ["connectbook02461.roomWatch"] = true, ["connectbook02461.freezeGuard"] = true,
       thermostatMode = true, thermostatWaterHeatingSetpoint = true, ["connectbook02461.boilerGasBill"] = true }
     if not OPTIONAL[id] then return true end
     local cc = self._caps[comp]
@@ -1257,6 +1259,78 @@ check(wt1("main") == 65.4 and wt1("ret") == 48.1, "공급 65.4 · 환수 48.1")
 msg(CMD.WATER, string.pack("<i2i2", 6600, 0x7FFF))                        -- 환수가 잠깐 안 읽힘
 check(w1.profile.id == "lynnai-water", "하나가 잠깐 빠져도 칸 구성 그대로")
 check(wt1("main") == 66.0 and wt1("ret") == 48.1, "공급만 갱신")
+
+print("[방 상태] 난방 중인 방(방 기준) · 저온 경고(기준 이하 + 외출도 시간 난방도 아님, 1°C 넘어야 풀림)")
+-- 방별 stat(0x83 켬·0x81 꺼짐 | 0x04 시간 | 0x08 예약 | 0x10 외출)과 현재 온도
+local function f09_watch(r1, r2, r3)
+  local t = {}; for i = 1, 54 do t[i] = 0 end
+  t[1], t[4] = r1[1], r1[2]; t[8], t[11] = r2[1], r2[2]; t[43], t[46] = r3[1], r3[2]
+  local o = {}; for i = 1, 54 do o[i] = string.format("%02x", t[i]) end
+  return table.concat(o)
+end
+local function rw(attr) return lastv("ba1b2c3", "rooms", attr) end
+reset()
+links({ { 6, "a1b2c3" }, { 9, "d4e5f6" } })
+state(6, "a1b2c3", F06)
+state(9, "d4e5f6", f09_watch({ 0x81, 20 }, { 0x81, 21 }, { 0x81, 22 }))
+local bw = driver._children["ba1b2c3"]
+check(bw._caps.rooms and bw._caps.rooms["connectbook02461.roomWatch"], "방이 붙은 보일러 → '방 상태' 구역")
+check(rw("heating") == "off" and rw("heatingRooms") == "없음", "모든 방 꺼짐 → 난방 중인 방 없음(보일러 난방 스위치는 켜져 있어도)")
+check(rw("cold") == "normal" and rw("coldRooms") == "없음", "따뜻함 → 저온 경고 정상")
+state(9, "d4e5f6", f09_watch({ 0x83, 20 }, { 0x81, 21 }, { 0x83, 22 }))
+check(rw("heating") == "on" and rw("heatingRooms") == "방1 · 거실", "방1·거실 난방 → 있음, 이름 '방1 · 거실'")
+state(9, "d4e5f6", f09_watch({ 0x83 | 0x10, 20 }, { 0x83 | 0x04, 21 }, { 0x83 | 0x08, 22 }))
+check(rw("heating") == "off", "외출·시간 난방·예약은 '난방 중'이 아님")
+state(9, "d4e5f6", f09_watch({ 0x81, 9 }, { 0x83 | 0x04, 8 }, { 0x81 | 0x10, 7 }))
+check(rw("cold") == "alert" and rw("coldRooms") == "방1 9°C", "꺼진 방1 9°C → 경고(시간 난방 방2·외출 거실은 아님)")
+state(9, "d4e5f6", f09_watch({ 0x83, 10 }, { 0x81, 21 }, { 0x81, 22 }))
+check(rw("cold") == "alert", "난방을 켜도 10°C(기준 이하)면 경고 그대로")
+state(9, "d4e5f6", f09_watch({ 0x83, 11 }, { 0x81, 21 }, { 0x81, 22 }))
+check(rw("cold") == "normal" and rw("coldRooms") == "없음", "11°C(기준 + 1) → 풀림")
+bw.preferences = { coldTemp = 15 }
+core.info_changed(nil, bw)
+check(rw("cold") == "alert" and rw("coldRooms") == "방1 11°C", "기준 15°C 로 바꾸면 방1 11°C 경고")
+state(9, "d4e5f6", f09_watch({ 0x81 | 0x10, 11 }, { 0x81, 21 }, { 0x81, 22 }))
+check(rw("cold") == "normal", "외출로 바꾸면 경고 풀림")
+
+print("[동파 방지] 허브의 0x11 → 방 상태의 '동파 방지'(켰을 때만 보임)")
+local function fz(flags, now, min, rooms)
+  local b = string.pack("<Bi2i2BBB", flags, now, min, 5, 10, #rooms)
+  for _, r in ipairs(rooms) do b = b .. string.char(9) .. mac3(r[1]) .. string.char(r[2]) end
+  msg(0x11, b)
+end
+check(not bw._caps.rooms["connectbook02461.freezeGuard"], "0x11 전(옛 허브) → 동파 방지 칸 없음")
+fz(0, 0x7FFF, 0x7FFF, {})
+check(not bw._caps.rooms["connectbook02461.freezeGuard"], "허브에서 꺼짐 → 칸 없음")
+fz(1 | 4, 760, 650, {})
+check(bw._caps.rooms["connectbook02461.freezeGuard"], "켜짐 → 칸 생김")
+check(rw("guard") == "idle" and rw("detail") == "영상 — 쉼 · 바깥 7.6°C · 1시간 뒤 6.5°C", "영상: " .. tostring(rw("detail")))
+fz(1 | 2 | 4, -120, -650, {})
+check(rw("guard") == "ready" and rw("detail"):find("^영하 — 5°C 이하면 10°C 로 보호 · 바깥 −1.2°C · 1시간 뒤 −6.5°C") ~= nil, "영하 대기: " .. tostring(rw("detail")))
+fz(1 | 2 | 4, -120, -650, { { "d4e5f6", 7 }, { "d4e5f6", 1 } })
+check(rw("guard") == "active" and rw("detail"):find("^보호 중: 거실 · 방1 · ") ~= nil, "보호 중: " .. tostring(rw("detail")))
+fz(1 | 2, 0x7FFF, 0x7FFF, {})
+check(rw("detail") == "영하 — 5°C 이하면 10°C 로 보호 · 바깥 온도 모름 — 영하로 침", "날씨 모름: " .. tostring(rw("detail")))
+fz(0, 0x7FFF, 0x7FFF, {})
+check(not bw._caps.rooms["connectbook02461.freezeGuard"], "다시 끄면 칸 숨김")
+
+print("[저온 경고 바깥 조건] 바깥 온도(0x11)가 coldOutdoor 이하일 때만 경고, 1°C 더 올라야 쉼, 모르면 조건 없음")
+state(9, "d4e5f6", f09_watch({ 0x81, 9 }, { 0x81, 21 }, { 0x81, 22 }))
+check(rw("cold") == "alert", "기본(30) → 바깥과 상관없이 경고")
+bw.preferences = { coldTemp = 10, coldOutdoor = 0 }
+fz(4, 760, 650, {})                                                     -- 동파 방지는 꺼짐이어도 바깥 온도는 옴
+core.info_changed(nil, bw)
+check(rw("cold") == "normal" and rw("coldRooms") == "없음 (바깥 6.5°C — 0°C 초과라 쉼)", "지금 7.6·1시간 뒤 6.5°C > 0°C → 쉼(낮은 쪽 표시): " .. tostring(rw("coldRooms")))
+fz(4, -50, -50, {})
+check(rw("cold") == "alert" and rw("coldRooms") == "방1 9°C", "바깥 −0.5°C → 경고")
+fz(4, 50, 50, {})
+check(rw("cold") == "alert", "바깥 0.5°C(조건 + 1 미만) → 경고 그대로")
+fz(4, 100, 100, {})
+check(rw("cold") == "normal", "바깥 1.0°C(조건 + 1) → 쉼")
+fz(0, 0x7FFF, 0x7FFF, {})
+check(rw("cold") == "alert", "바깥 온도 모름 → 조건 없이 경고")
+fz(4, 150, -20, {})
+check(rw("cold") == "alert", "지금 1.5°C 라도 1시간 뒤 −0.2°C → 경고")
 
 print(string.format("\n== %d통과 / %d실패 ==", pass, fail))
 os.exit(fail == 0 and 0 or 1)

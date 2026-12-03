@@ -178,6 +178,7 @@ def build_state(core, hub_id):
             "mode": hub_proxy.mode_json(),                   # set = 정해 둔 모드, fallback = 서버에 닿지 않아 직접 받는 중
             "cmd": core.cmd_info(),                          # 명령 확인 누계·온수 예열 자동 끄기(ESP32 와 같은 칸)
             "boilers": boilers, "thermostats": thermostats,
+            "freeze": core.freeze.state_json() if getattr(core, "freeze", None) else None,   # 동파 방지(ESP32 와 같은 칸)
             "boiler": boilers[0] if boilers else None,       # 하위호환(기록기)
             "rooms": thermostats[0] if thermostats else None}
 
@@ -219,6 +220,8 @@ def build_metrics(core, hub_id):
                     continue
                 v = (int(bool(r[z[idx]] & mask)) if mask else r[z[idx]])
                 L.append(f'lynnai_zone_{metric}{{mac="{mac}",zone="{z[0]}",name="{_room_name(z, core.label)}"}} {v}')
+    if getattr(core, "freeze", None):
+        L += core.freeze.metrics()
     return "\n".join(L) + "\n"
 
 

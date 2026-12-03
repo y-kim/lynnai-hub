@@ -32,6 +32,7 @@
 #include "hub_lan.h"
 #include "hub_sensors.h"
 #include "hub_water.h"
+#include "hub_freeze.h"
 #include "hub_tariff.h"
 #include "hub_proxy.h"
 #include "hub_diag.h"
@@ -506,6 +507,16 @@ static esp_err_t state_get(httpd_req_t *req)
         httpd_resp_sendstr_chunk(req, wi);
         httpd_resp_sendstr_chunk(req, ",");
     }
+    {
+        char *fz = malloc(1536);
+        if (fz) {
+            hub_freeze_json(fz, 1536);
+            httpd_resp_sendstr_chunk(req, "\"freeze\":");
+            httpd_resp_sendstr_chunk(req, fz);
+            httpd_resp_sendstr_chunk(req, ",");
+            free(fz);
+        }
+    }
 
     gas_view_t g;
     uint32_t step;
@@ -703,6 +714,14 @@ static esp_err_t metrics_get(httpd_req_t *req)
             if (!isnan(wr)) CHUNK("# TYPE lynnai_water_return_celsius gauge\nlynnai_water_return_celsius %.2f\n", wr);
         }
     }
+    {
+        char *fz = malloc(640);
+        if (fz) {
+            hub_freeze_metrics(fz, 640);
+            httpd_resp_sendstr_chunk(req, fz);
+            free(fz);
+        }
+    }
     gas_view_t g;
     uint32_t step;
     if (hub_sensors_gas(&g, &step)) {
@@ -808,7 +827,7 @@ static bool admin_or_dbg(httpd_req_t *req)
 /* GET /api/v1/bootlog — 부팅 기록(이번·직전 부팅 로그, 부팅 이력). 읽기 API 와 같은 인증(바꾸는 인자는 위 규칙) */
 static esp_err_t bootlog_get(httpd_req_t *req)
 {
-    static const char *const SET[] = { "zblvl", "cloudblock", "cmddrop", "preoff", "reboot", NULL };
+    static const char *const SET[] = { "zblvl", "cloudblock", "cmddrop", "preoff", "reboot", "freezetest", "freezewx", NULL };
     if (needs_admin(req, SET) ? !admin_or_dbg(req) : !api_or_dbg(req)) {
         return ESP_OK;
     }

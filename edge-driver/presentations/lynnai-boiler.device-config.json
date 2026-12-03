@@ -103,6 +103,20 @@
       "version": 1,
       "values": [],
       "patch": []
+    },
+    {
+      "component": "rooms",
+      "capability": "connectbook02461.roomWatch",
+      "version": 1,
+      "values": [],
+      "patch": []
+    },
+    {
+      "component": "rooms",
+      "capability": "connectbook02461.freezeGuard",
+      "version": 1,
+      "values": [],
+      "patch": []
     }
   ],
   "automation": {
@@ -202,6 +216,22 @@
       {
         "component": "gas",
         "capability": "connectbook02461.boilerGasBill",
+        "version": 1,
+        "values": [],
+        "patch": [],
+        "exclusion": []
+      },
+      {
+        "component": "rooms",
+        "capability": "connectbook02461.roomWatch",
+        "version": 1,
+        "values": [],
+        "patch": [],
+        "exclusion": []
+      },
+      {
+        "component": "rooms",
+        "capability": "connectbook02461.freezeGuard",
         "version": 1,
         "values": [],
         "patch": [],

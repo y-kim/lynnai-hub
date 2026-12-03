@@ -129,6 +129,7 @@ typedef struct { uint8_t n; tmon2_t m[MON_MAX]; } mon2_blob_t;
 static tmon_t s_mon[MON_MAX];
 static int    s_mon_n;
 static SemaphoreHandle_t s_lock;
+static SemaphoreHandle_t s_get_mx;           /* HTTPS 는 한 번에 하나만(가스 요금·날씨가 겹치면 힙을 두 배로 쓴다) */
 
 /* ---------------------------------------------------------------- 저장 */
 static void save_cfg(void)
@@ -330,7 +331,7 @@ static void get_low_tick(void *arg)
     }
 }
 
-static int http_get(const char *url, char *buf, int cap)
+static int http_get_ca(const char *url, const char *pem, size_t pem_len, char *buf, int cap)
 {
     buf[0] = 0;
     if (!tls_room()) {
@@ -345,8 +346,8 @@ static int http_get(const char *url, char *buf, int cap)
         .url = url,
         .event_handler = on_http,
         .user_data = &rx,
-        .cert_pem = gas_ca_pem_start,
-        .cert_len = (size_t)(gas_ca_pem_end - gas_ca_pem_start),
+        .cert_pem = pem,
+        .cert_len = pem_len,
         .timeout_ms = 10000,
         .buffer_size = 1024,
     };
@@ -383,6 +384,32 @@ static int http_get(const char *url, char *buf, int cap)
         return -1;
     }
     return rx.len;
+}
+
+
+static int http_get(const char *url, char *buf, int cap)
+{
+    if (!s_get_mx) {
+        s_get_mx = xSemaphoreCreateMutex();
+    }
+    xSemaphoreTake(s_get_mx, portMAX_DELAY);
+    int n = http_get_ca(url, gas_ca_pem_start, (size_t)(gas_ca_pem_end - gas_ca_pem_start), buf, cap);
+    xSemaphoreGive(s_get_mx);
+    return n;
+}
+
+int hub_https_get(const char *url, const char *pem, size_t pem_len, char *buf, int cap, char *err, size_t errcap)
+{
+    if (!s_get_mx) {
+        s_get_mx = xSemaphoreCreateMutex();
+    }
+    xSemaphoreTake(s_get_mx, portMAX_DELAY);
+    int n = http_get_ca(url, pem, pem_len, buf, cap);
+    if (err && errcap) {
+        strlcpy(err, n < 0 ? s_get_err : "", errcap);
+    }
+    xSemaphoreGive(s_get_mx);
+    return n;
 }
 
 static bool num_after(const char *body, const char *key, double *out)
@@ -814,6 +841,9 @@ static void tariff_task(void *arg)
 
 void hub_tariff_init(void)
 {
+    if (!s_get_mx) {
+        s_get_mx = xSemaphoreCreateMutex();      /* 날씨(hub_freeze)도 같이 쓴다 — 태스크가 뜨기 전에 */
+    }
     s_lock = xSemaphoreCreateMutex();
     load_cfg();
     mon_load();

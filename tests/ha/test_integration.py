@@ -106,6 +106,13 @@ async def test_entities_show_the_hub_state(hass: HomeAssistant, entry, fake_hub)
     assert s.get("climate.room_2").state == "off"
     assert s.get("climate.living_room").state == "heat"
     assert s.get("switch.living_room_reservation").state == "off"
+    heating = s.get(f"binary_sensor.boiler_{BOILER}_rooms_heating")        # the rooms, not the boiler's switch
+    assert heating.state == "on" and heating.attributes["rooms"] == ["Room 1", "Living room"]
+    cold = s.get(f"binary_sensor.boiler_{BOILER}_low_room_temperature")
+    assert cold.state == "off" and cold.attributes["rooms"] == []
+    assert s.get(f"number.boiler_{BOILER}_low_temperature_warning").state == "10"
+    assert s.get(f"number.boiler_{BOILER}_low_temperature_warning_outdoor_at_or_below").state == "30"
+    assert s.get(f"binary_sensor.lynnai_hub_{HUB_ID.lower()}_freeze_protection") is None   # until the hub reports it
 
     assert s.get("sensor.room_sensor_temperature").state == "25.3"
     assert s.get("sensor.room_sensor_humidity").state == "34"
@@ -491,3 +498,18 @@ async def test_heating_water_single_probe(hass: HomeAssistant, entry, fake_hub):
     assert s.get("sensor.heating_water_supply").state == "65.4"
     await _settle(hass, lambda: s.get("sensor.heating_water_supply_return") is not None)
     assert s.get("sensor.heating_water_supply_return").state == "17.3"
+
+
+async def test_freeze_protection_from_the_hub(hass: HomeAssistant, entry, fake_hub):
+    hub = f"lynnai_hub_{HUB_ID.lower()}"
+    frame = struct.pack("<BhhBBB", 1 | 2 | 4, -120, -650, 5, 10, 1) + bytes([9]) + bytes.fromhex(THERMO) + bytes([7])
+    await fake_hub.push(0x11, frame)
+    await _settle(hass, lambda: hass.states.get(f"binary_sensor.{hub}_freeze_protection") is not None)
+    guard = hass.states.get(f"binary_sensor.{hub}_freeze_protection")
+    assert guard.state == "on" and guard.attributes["rooms"] == ["Living room"] and guard.attributes["freezing"] is True
+    assert hass.states.get(f"sensor.{hub}_outdoor_temperature").state == "-1.2"
+    assert hass.states.get(f"sensor.{hub}_outdoor_in_1_hour").state == "-6.5"
+    await fake_hub.push(0x11, struct.pack("<BhhBBB", 1 | 2, 0x7FFF, 0x7FFF, 5, 10, 0))
+    await _settle(hass, lambda: hass.states.get(f"binary_sensor.{hub}_freeze_protection").state == "off")
+    assert hass.states.get(f"sensor.{hub}_outdoor_temperature").state == "unavailable"
+

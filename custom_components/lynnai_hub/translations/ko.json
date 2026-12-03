@@ -47,6 +47,15 @@
       },
       "gas_no_pulse": {
         "name": "계량기 펄스 없음"
+      },
+      "rooms_heating": {
+        "name": "난방 중인 방"
+      },
+      "rooms_cold": {
+        "name": "저온 경고"
+      },
+      "freeze_guard": {
+        "name": "동파 방지"
       }
     },
     "number": {
@@ -58,6 +67,12 @@
       },
       "heating_water_setpoint": {
         "name": "난방수 온도"
+      },
+      "cold_limit": {
+        "name": "저온 경고 온도"
+      },
+      "cold_outdoor": {
+        "name": "저온 경고 바깥 조건"
       }
     },
     "select": {
@@ -193,6 +208,12 @@
       },
       "water_delta": {
         "name": "공급−환수 차이"
+      },
+      "outdoor_temperature": {
+        "name": "바깥 온도"
+      },
+      "outdoor_1h_temperature": {
+        "name": "바깥 온도(1시간 뒤)"
       }
     },
     "switch": {

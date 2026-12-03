@@ -42,3 +42,7 @@ int  hub_tariff_month_at(int i, int *year, int *month, double *m3, uint32_t *won
 int  hub_tariff_source(int *cfg);
 bool hub_tariff_set_period_use(uint32_t use_l, char *msg, int msglen);   /* 이번 청구 기간 사용량 맞추기(L) */
 void hub_tariff_send_bill(void);   /* 보일러 카드용 이번 기간 사용량·예상 청구액(CMD 0x0f) */
+
+/* HTTPS GET(핀한 CA pem, 집 DNS, 힙 여유 기다림 — 가스 요금 조회와 같은 길, 한 번에 하나씩).
+ * 받은 바이트 수(본문은 buf 에 NUL 종단), 실패 -1(까닭은 err). 다른 모듈(날씨)도 쓴다. */
+int hub_https_get(const char *url, const char *pem, size_t pem_len, char *buf, int cap, char *err, size_t errcap);

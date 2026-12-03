@@ -1,4 +1,4 @@
-"""Burner state of a boiler, a gas meter that gives no pulses while the boiler burns, and whether the hub is connected."""
+"""Burner state of a boiler, rooms heating and rooms too cold, a gas meter that gives no pulses while the boiler burns, and whether the hub is connected."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from . import LynnaiConfigEntry
 from . import protocol as p
 from .const import DOMAIN
-from .entity import BoilerEntity, HubModeEntity, LynnaiEntity, PluginEntity, setup_dynamic
+from .entity import BoilerEntity, HubEntity, HubModeEntity, LynnaiEntity, PluginEntity, setup_dynamic, zone_name
 
 BURNERS = {"heat_burning": "heat_burning", "hot_water_burning": "hot_water_burning"}
 
@@ -25,8 +25,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: LynnaiConfigEntry, async
             entry.entry_id,
             async_add_entities,
             lambda: [Burner(hass, hub, entry.entry_id, mac, key) for mac in hub.boilers for key in BURNERS]
+            + [cls(hass, hub, entry.entry_id, mac) for mac in hub.boilers if hub.zones_of_boiler(mac) for cls in (RoomsHeating, RoomsCold)]
             + ([CloudFallback(hub, entry.entry_id)] if hub.mode is not None else [])
-            + ([GasNoPulse(hass, hub, entry.entry_id)] if hub.gas is not None else []),
+            + ([GasNoPulse(hass, hub, entry.entry_id)] if hub.gas is not None else [])
+            + ([FreezeGuard(hub, entry.entry_id)] if hub.freeze is not None else []),
         )
     )
 
@@ -42,6 +44,47 @@ class Burner(BoilerEntity, BinarySensorEntity):
     def is_on(self) -> bool | None:
         state = self.state_or_none
         return getattr(state, self._field) if state else None
+
+
+class _RoomList(BoilerEntity, BinarySensorEntity):
+    """On while the list of rooms is not empty; the room names are in the `rooms` attribute."""
+
+    def _rooms(self) -> list[tuple[str, str]]:
+        raise NotImplementedError
+
+    @property
+    def is_on(self) -> bool:
+        return bool(self._rooms())
+
+    @property
+    def extra_state_attributes(self) -> dict[str, list[str]]:
+        return {"rooms": [zone_name(self.hass, zone_id, self.hub.labels.get(tmac)) for tmac, zone_id in self._rooms()]}
+
+
+class RoomsHeating(_RoomList):
+    """On while at least one room heats to a temperature (not away, reserved or in time mode) — the rooms, not the
+    boiler's heating switch. For an automation that warns when everyone left while a room still heats."""
+
+    _attr_icon = "mdi:radiator"
+
+    def __init__(self, hass: HomeAssistant, hub, entry_id: str, mac: str) -> None:
+        super().__init__(hass, hub, entry_id, mac, "rooms_heating")
+
+    def _rooms(self) -> list[tuple[str, str]]:
+        return self.hub.heating_rooms(self.mac)
+
+
+class RoomsCold(_RoomList):
+    """On while a room is at or below the low-temperature limit (number entity, 10 °C by default) and is neither
+    away nor in time mode. Off again 1 °C above the limit."""
+
+    _attr_device_class = BinarySensorDeviceClass.COLD
+
+    def __init__(self, hass: HomeAssistant, hub, entry_id: str, mac: str) -> None:
+        super().__init__(hass, hub, entry_id, mac, "rooms_cold")
+
+    def _rooms(self) -> list[tuple[str, str]]:
+        return self.hub.cold_rooms(self.mac)
 
 
 class HubConnected(LynnaiEntity, BinarySensorEntity):
@@ -87,3 +130,30 @@ class GasNoPulse(PluginEntity, BinarySensorEntity):
     @property
     def is_on(self) -> bool:
         return self.hub.plugins.gas_no_pulse()
+
+
+class FreezeGuard(HubEntity, BinarySensorEntity):
+    """On while the hub is heating a room to keep it from freezing (turned on on the hub's admin page). The rooms are
+    in `rooms`; `enabled` / `freezing` tell whether it is on and whether today counts as freezing."""
+
+    _attr_device_class = BinarySensorDeviceClass.RUNNING
+    _attr_icon = "mdi:snowflake-thermometer"
+
+    def __init__(self, hub, entry_id: str) -> None:
+        super().__init__(hub, entry_id, "freeze_guard")
+
+    @property
+    def available(self) -> bool:
+        return self.hub.connected and self.hub.freeze is not None
+
+    @property
+    def is_on(self) -> bool:
+        return bool(self.hub.freeze_rooms())
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        f = self.hub.freeze
+        return {
+            "enabled": f.enabled, "freezing": f.freezing, "act_temperature": f.act_c, "protect_temperature": f.protect_c,
+            "rooms": [zone_name(self.hass, zone_id, self.hub.labels.get(mac)) for mac, zone_id in self.hub.freeze_rooms()],
+        } if f else {}

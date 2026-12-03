@@ -39,6 +39,7 @@
 #include "hub_room_calc.h"
 #include "hub_bbox.h"
 #include "hub_water.h"
+#include "hub_freeze.h"
 
 static const char *TAG = "HUB_SENSORS";
 
@@ -990,6 +991,7 @@ void hub_sensors_refresh(void)
     s_plug_dirty = true;
     s_room_dirty = true;
     hub_water_refresh();
+    hub_freeze_resend();
 }
 
 /* 가스 플러그인의 '즉시 동작'(관리 화면): 지금 계량기 숫자에 맞춘다 */

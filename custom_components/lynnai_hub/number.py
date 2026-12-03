@@ -1,13 +1,14 @@
-"""Boiler heating setpoint and the per-room reservation length."""
+"""Boiler heating setpoint, the room low-temperature warning limit and the per-room reservation length."""
 
 from __future__ import annotations
 
-from homeassistant.components.number import NumberDeviceClass, NumberEntity, NumberMode
-from homeassistant.const import UnitOfTemperature, UnitOfTime
+from homeassistant.components.number import NumberDeviceClass, NumberEntity, NumberMode, RestoreNumber
+from homeassistant.const import EntityCategory, UnitOfTemperature, UnitOfTime
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import LynnaiConfigEntry, protocol as p
+from .hub import COLD_DEFAULT, COLD_OUTDOOR_ANY
 from .entity import BoilerEntity, ZoneEntity, setup_dynamic
 
 
@@ -16,6 +17,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: LynnaiConfigEntry, async
 
     def make():
         out = [HeatSetpoint(hass, hub, entry.entry_id, mac) for mac in hub.boilers]
+        out += [ColdLimit(hass, hub, entry.entry_id, mac) for mac in hub.boilers if hub.zones_of_boiler(mac)]
+        out += [ColdOutdoor(hass, hub, entry.entry_id, mac) for mac in hub.boilers if hub.zones_of_boiler(mac)]
         out += [ReservationHours(hass, hub, entry.entry_id, mac, z) for mac, zones in hub.zones.items() for z in zones]
         return out
 
@@ -56,6 +59,73 @@ class HeatSetpoint(BoilerEntity, NumberEntity):
 
     async def async_set_native_value(self, value: float) -> None:
         await self.hub.set_boiler_heat_setpoint(self.mac, value)
+
+
+class ColdLimit(BoilerEntity, RestoreNumber):
+    """Room low-temperature warning limit for this boiler's rooms (see binary_sensor RoomsCold). Kept by Home
+    Assistant across restarts; the hub does not know it."""
+
+    _attr_device_class = NumberDeviceClass.TEMPERATURE
+    _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+    _attr_native_min_value = 0
+    _attr_native_max_value = 25
+    _attr_native_step = 1
+    _attr_mode = NumberMode.BOX
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(self, hass: HomeAssistant, hub, entry_id: str, mac: str) -> None:
+        super().__init__(hass, hub, entry_id, mac, "cold_limit")
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        last = await self.async_get_last_number_data()
+        if last is not None and last.native_value is not None:
+            self.hub.cold_limit[self.mac] = last.native_value
+
+    @property
+    def available(self) -> bool:
+        return True                     # a setting: changeable while the boiler is offline too
+
+    @property
+    def native_value(self) -> float:
+        return self.hub.cold_limit.get(self.mac, COLD_DEFAULT)
+
+    async def async_set_native_value(self, value: float) -> None:
+        self.hub.set_cold_limit(self.mac, value)
+
+
+class ColdOutdoor(BoilerEntity, RestoreNumber):
+    """Outdoor condition of the low-temperature warning: warn only while the outdoor temperature (from the hub's
+    weather, located on its freeze-protection card) is at or below this. 30 °C = whatever the weather. Kept by Home
+    Assistant across restarts; the hub does not know it."""
+
+    _attr_device_class = NumberDeviceClass.TEMPERATURE
+    _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+    _attr_native_min_value = -30
+    _attr_native_max_value = COLD_OUTDOOR_ANY
+    _attr_native_step = 1
+    _attr_mode = NumberMode.BOX
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(self, hass: HomeAssistant, hub, entry_id: str, mac: str) -> None:
+        super().__init__(hass, hub, entry_id, mac, "cold_outdoor")
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        last = await self.async_get_last_number_data()
+        if last is not None and last.native_value is not None:
+            self.hub.cold_outdoor[self.mac] = last.native_value
+
+    @property
+    def available(self) -> bool:
+        return True
+
+    @property
+    def native_value(self) -> float:
+        return self.hub.cold_outdoor.get(self.mac, COLD_OUTDOOR_ANY)
+
+    async def async_set_native_value(self, value: float) -> None:
+        self.hub.set_cold_outdoor(self.mac, value)
 
 
 class ReservationHours(ZoneEntity, NumberEntity):
