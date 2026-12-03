@@ -639,7 +639,8 @@ void hub_freeze_render(char *o, size_t cap)
     cat_f(o, cap, "<label>보호 온도 (°C, 이 온도로 난방)</label><input name=set type=number min=5 max=25 value=%u>", s_set_c);
     cat_f(o, cap, "<label>위치 (위도, 경도 — 날씨용, 소수 첫째 자리까지만 보냄)</label>"
                   "<input name=lat inputmode=decimal value=\"%s\" placeholder=\"예: 37.5\"> "
-                  "<input name=lon inputmode=decimal value=\"%s\" placeholder=\"예: 127.0\">", la, lo);
+                  "<input name=lon inputmode=decimal value=\"%s\" placeholder=\"예: 127.0\"> "
+                  "<button type=button class=lnk onclick=geoLoc()>이 기기(휴대폰·PC) 위치로 채우기</button>", la, lo);
     /* 제외할 방: 지금 아는 방 + 저장된 제외 */
     strlcat(o, "<label>제외할 방 (보호하지 않음)</label><div>", cap);
     bool any = false;

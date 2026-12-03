@@ -411,6 +411,7 @@ static esp_err_t login_page(httpd_req_t *req, const char *msg)
 /* 관리 화면 공통: 별명 팝업 + 변경 추적(바뀐 줄 옅은 테두리, 저장 버튼은 바뀐 게 있을 때만 강조) + 버튼을 새로 열지 않고 보내기.
  * 저장 버튼은 class=sv 를 단다. 별명 칩은 editAlias('<mac>') 를 부르고, 팝업 [저장]은 숨은 a_<mac> 에 값을 넣고
  * 그 폼을 바로 제출한다(별도 저장 버튼을 또 누를 필요 없음). */
+#define GEO_HELPER_URL "https://y-kim.github.io/lynnai-hub/geo.html"   /* docs/geo.html (GitHub Pages) */
 static const char ADMIN_EXTRA[] =
     "<dialog id=adlg><h3 style='margin-top:0'>이름</h3><p class=muted style='margin:0 0 8px'>비우고 저장하면 기기를 삭제합니다</p>"
     "<input id=adin maxlength=20 placeholder='예: 거실 보일러'>"
@@ -443,6 +444,17 @@ static const char ADMIN_EXTRA[] =
     "border-radius:10px;color:#fff;z-index:9;box-shadow:0 4px 16px #000a;background:'+(k?'#1d5c2e':'#7a1f1f');"
     "document.body.appendChild(e);setTimeout(function(){e.remove()},ms||4500)}"
     "var am=document.getElementById('amsg');if(am&&window._ajx>1)toast(am.textContent,am.className=='ok');"
+    /* 동파 방지 '이 기기 위치로 채우기': 브라우저는 https 에서만 위치를 주므로 http 관리 화면이면 HTTPS 도우미(geo.html)를 거쳐
+     * /admin#loc=<위도>,<경도> 로 돌아온다. 칸만 채우고 저장은 사람이 누른다. */
+    "function putLoc(la,lo){var f=document.querySelector('form[action=\"/admin/freeze\"]');if(!f)return;"
+    "var e=f.elements;e.lat.value=la;e.lon.value=lo;e.lat.dispatchEvent(new Event('input',{bubbles:true}));"
+    "if(f.scrollIntoView)f.scrollIntoView({block:'center'});toast('위치를 채웠습니다 — 저장을 누르세요',true)}"
+    "window.geoLoc=function(){if(window.isSecureContext&&navigator.geolocation){"
+    "navigator.geolocation.getCurrentPosition(function(p){putLoc(p.coords.latitude.toFixed(4),p.coords.longitude.toFixed(4))},"
+    "function(){toast('위치를 받지 못했습니다',false)},{timeout:20000});return}"
+    "location.href='" GEO_HELPER_URL "#hub='+encodeURIComponent(location.origin)};"
+    "var gl=/^#loc=(-?[0-9.]+),(-?[0-9.]+)$/.exec(location.hash);"
+    "if(gl){history.replaceState(null,'',location.pathname+location.search);putLoc(gl[1],gl[2])}"
     "if(!window._ajx){window._ajx=1;var lb;"
     "document.addEventListener('click',function(e){var b=e.target.closest&&e.target.closest('button');if(b)lb=b},true);"
     "document.addEventListener('submit',function(e){var f=e.target,a=f.getAttribute('action')||'';"
