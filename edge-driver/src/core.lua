@@ -237,6 +237,8 @@ local function decode_boiler(blob)
   m.ondol_set = hx(13, 15)
   m.room_set = hx(15, 17)
   m.heat_temp = m.heat_mode == "실내" and m.room_set or m.ondol_set
+  m.heat_burn = ch(8) == "1"                        -- 실제 연소 중(난방/온수) — 스펙 heatCombustionStatus/hotWaterCombustionStatus
+  m.hw_burn = ch(9) == "1"
   -- 예약(읽기전용 표시용): 위치 40 reservationStatus, 41 reservationType(0 일반/1 24시간/2 패턴).
   -- 스펙 '위치'=문자열index+1 → ch(39)/ch(40). 명령은 안 보냄(코드 96 미검증).
   if #raw > 40 then
@@ -474,15 +476,19 @@ local function heat_range(t, mode)
 end
 
 local RES_LABEL = { [0] = "예약", [1] = "예약(24시간)", [2] = "예약(패턴)" }
+-- 상태 글의 불꽃 🔥 는 타고 있는 항목 이름 바로 뒤에: 보일러는 실제 연소(니블 8 난방 → 난방 항목, 9 온수 → 온수 항목),
+-- 방은 그 방 밸브가 열려 난방수가 돌 때(stat 0x40) 방 항목 — 예 "난방수🔥 75°C · 온수 60°C", "꺼짐 · 온수🔥 60°C", "21°C · 난방🔥 23°C".
+-- (최상위 지역 변수가 한도 200 에 닿아 있어 새 지역 변수를 만들지 않는다)
 local function main_text(m)
   local function t(v) return (tonumber(v) or 0) > 0 and (" " .. deg(v)) or "" end
   local function res(s) return m.reservation and (s .. " · " .. (RES_LABEL[m.reservation_type] or "예약")) or s end
   if not m.power then return res("꺼짐") end
+  local hf = m.heat_burn and "🔥" or ""
   local heat
-  if m.outing then heat = "외출"
-  elseif m.heat then heat = (m.water and "난방수" or m.heat_mode) .. t(m.heat_temp)
+  if m.outing then heat = "외출" .. hf
+  elseif m.heat then heat = (m.water and "난방수" or m.heat_mode) .. hf .. t(m.heat_temp)
   else heat = "꺼짐" end
-  if m.hotwater then return res(heat .. " · 온수" .. t(m.hw_set)) end
+  if m.hotwater then return res(heat .. " · 온수" .. (m.hw_burn and "🔥" or "") .. t(m.hw_set)) end
   if heat == "꺼짐" then return res("대기") end
   return res(heat)
 end
@@ -520,6 +526,11 @@ local function zone_text(m, z)
   elseif (m and (not m.power or not m.heat)) or not z.on then what = "꺼짐"
   elseif z.time then what = "시간 난방 " .. time_label(z.tmin)
   else what = "난방 " .. deg(z.target) end
+  if z.heating then                                    -- 밸브 열림: 첫 낱말(난방·시간 난방·예약…) 바로 뒤에 불꽃
+    local sp = what:find(" ", 1, true)
+    if what:sub(1, 7) == "시간 난방" then sp = what:find(" ", 8, true) end
+    what = sp and (what:sub(1, sp - 1) .. "🔥" .. what:sub(sp)) or (what .. "🔥")
+  end
   return deg(z.current) .. " · " .. what
 end
 

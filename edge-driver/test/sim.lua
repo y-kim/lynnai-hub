@@ -1332,5 +1332,33 @@ check(rw("cold") == "alert", "바깥 온도 모름 → 조건 없이 경고")
 fz(4, 150, -20, {})
 check(rw("cold") == "alert", "지금 1.5°C 라도 1시간 뒤 −0.2°C → 경고")
 
+print("[불꽃] 상태 글 🔥 는 타는 항목 뒤: 보일러 실제 연소(니블 8 난방·9 온수), 방 밸브 열림(stat 0x40)")
+do
+  local F06B = "10110000003c041001800fff00000550"
+  local function burn(n8, n9) return F06B:sub(1, 8) .. n8 .. n9 .. F06B:sub(11) end
+  local function bst() return lastv("ba1b2c3", "main", "status") or "" end
+  local function zst(id) return lastv("td4e5f6_" .. id, "main", "roomStatus") or "" end
+  reset()
+  links({ { 6, "a1b2c3" }, { 9, "d4e5f6" } })
+  state(6, "a1b2c3", burn("0", "0"))
+  check(not bst():find("🔥", 1, true), "연소 안 함 → 불꽃 없음 (" .. bst() .. ")")
+  state(6, "a1b2c3", burn("1", "0"))
+  check(bst() == "온돌🔥 65°C · 온수 60°C", "난방 연소 → 난방 항목 뒤에 불꽃 (" .. bst() .. ")")
+  state(6, "a1b2c3", burn("0", "1"))
+  check(bst() == "온돌 65°C · 온수🔥 60°C", "온수 연소 → 온수 항목 뒤에 불꽃 (" .. bst() .. ")")
+  state(6, "a1b2c3", burn("1", "1"))
+  check(bst() == "온돌🔥 65°C · 온수🔥 60°C", "둘 다 연소 → 둘 다 (" .. bst() .. ")")
+  state(6, "a1b2c3", burn("0", "0"))
+  check(not bst():find("🔥", 1, true), "연소 끝 → 불꽃 사라짐")
+  -- 방: 0x83 켜짐(밸브 닫힘) / 0xc3 켜짐 + 난방 중(밸브 열림)
+  local t = {}; for i = 1, 54 do t[i] = 0 end
+  t[1] = 0xc3; t[8] = 0x83; t[43] = 0x81; t[4] = 20; t[5] = 24; t[11] = 21; t[12] = 22; t[46] = 22; t[47] = 22
+  local h = {}; for i = 1, 54 do h[i] = string.format("%02x", t[i]) end
+  state(9, "d4e5f6", table.concat(h))
+  check(zst("z1") == "20°C · 난방🔥 24°C", "방1 밸브 열림 → '난방' 뒤에 불꽃 (" .. zst("z1") .. ")")
+  check(not zst("z2"):find("🔥", 1, true), "방2 켜졌지만 밸브 닫힘 → 불꽃 없음 (" .. zst("z2") .. ")")
+  check(not zst("z3"):find("🔥", 1, true), "방3(거실) 꺼짐 → 불꽃 없음")
+end
+
 print(string.format("\n== %d통과 / %d실패 ==", pass, fail))
 os.exit(fail == 0 and 0 or 1)
