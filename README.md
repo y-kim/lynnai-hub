@@ -121,6 +121,7 @@ Assistant over LAN. **[More in English ↓](#english)**
 | └ `lynnai-hub/` | 허브용 드라이버(Zigbee). 공통 로직 `src/core.lua`, 하드웨어 없는 시험 `test/` |
 | └ `lynnai-hub-lan/` | 같은 코어를 쓰는 LAN 드라이버(SSDP + TCP 8484) |
 | └ `temp-humidity/` | 허브와 별개인 Zigbee 온습도계 드라이버: 기기마다 실내/실외 설정, 실외는 앱의 집 온도에서 빠짐(스마트싱스 기본 드라이버 수정판, Apache-2.0) |
+| └ `sonoff-s60/` | 허브와 별개인 SONOFF S60 Zigbee 플러그 드라이버: 전력·전류·전압·전력량, 스마트싱스 에너지 보고, 전원 복구 상태·표시등 설정(실기기 미확인) |
 | `docs/` | 설치·운영 안내: [ESP32 허브](docs/esp32-hub.md), [NAS 허브](docs/nas-hub.md) · [린나이 클라우드 API 규약](docs/rinnai-api.md) |
 | `tools/hub_doctor.py` | PC 에서 허브 고장 진단(API · 스마트싱스 CLI · USB 시리얼) |
 | `server/lynnai-nas/` | ESP32 없이 **NAS 도커**로 같은 일을 하는 LAN 전용 허브(파이썬 판, 프록시/단독). 집 네트워크의 DNS 서버를 바꿔야 합니다 — [docs/nas-hub.md](docs/nas-hub.md) |
@@ -230,6 +231,7 @@ Conditions and exceptions are in [docs/esp32-hub.md](docs/esp32-hub.md) (Korean)
 | └ `lynnai-hub/` | Hub driver (Zigbee). Shared logic in `src/core.lua`, hardware-free tests in `test/` |
 | └ `lynnai-hub-lan/` | LAN driver using the same core (SSDP + TCP 8484) |
 | └ `temp-humidity/` | Standalone Zigbee temperature/humidity driver (not tied to the hub): per-device Indoor/Outdoor setting, outdoor sensors left out of the app's home temperature (modified stock SmartThings driver, Apache-2.0) |
+| └ `sonoff-s60/` | Standalone SONOFF S60 Zigbee plug driver: power, current, voltage, energy, SmartThings Energy reports, power-on state and LED settings (not yet tested on a real plug) |
 | `custom_components/lynnai_hub/` | Home Assistant custom integration |
 | `docs/` | Guides: [ESP32 hub](docs/esp32-hub.md), [NAS hub](docs/nas-hub.md) · [Rinnai cloud API notes](docs/rinnai-api.md) (Korean) |
 | `tools/hub_doctor.py` | Hub diagnostics from a PC (API · SmartThings CLI · USB serial) |

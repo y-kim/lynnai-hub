@@ -1,0 +1,11 @@
+zigbeeManufacturer:
+  - id: "SONOFF/S60ZBTPF"
+    deviceLabel: SONOFF S60 Plug
+    manufacturer: SONOFF
+    model: S60ZBTPF
+    deviceProfileName: sonoff-s60-plug
+  - id: "SONOFF/S60ZBTPG"
+    deviceLabel: SONOFF S60 Plug
+    manufacturer: SONOFF
+    model: S60ZBTPG
+    deviceProfileName: sonoff-s60-plug

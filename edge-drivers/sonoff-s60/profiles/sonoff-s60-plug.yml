@@ -1,0 +1,42 @@
+name: sonoff-s60-plug
+components:
+  - id: main
+    capabilities:
+      - id: switch
+        version: 1
+      - id: powerMeter
+        version: 1
+      - id: energyMeter
+        version: 1
+      - id: voltageMeasurement
+        version: 1
+      - id: currentMeasurement
+        version: 1
+      - id: powerConsumptionReport
+        version: 1
+      - id: refresh
+        version: 1
+      - id: firmwareUpdate
+        version: 1
+    categories:
+      - name: SmartPlug
+preferences:
+  - name: powerOnState
+    title: 전원이 돌아왔을 때 상태
+    description: 정전 뒤나 다시 꽂았을 때 플러그가 어떤 상태로 시작할지
+    required: false
+    preferenceType: enumeration
+    definition:
+      options:
+        previous: 꺼지기 전 상태
+        "on": 켜짐
+        "off": 꺼짐
+        toggle: 반대로
+      default: previous
+  - name: networkLed
+    title: 파란 네트워크 표시등
+    description: 끄면 연결 상태를 알리는 파란 불이 꺼집니다
+    required: false
+    preferenceType: boolean
+    definition:
+      default: true

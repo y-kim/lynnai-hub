@@ -1,0 +1,5 @@
+name: 'SONOFF S60 Zigbee Plug'
+packageKey: 'sonoff.s60.zigbee.plug'
+description: 'SONOFF iPlug S60ZBTPF / S60ZBTPG — switch, power, energy, voltage, current, power-on state, network LED (v0.1)'
+permissions:
+  zigbee: {}
