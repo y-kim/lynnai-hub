@@ -547,3 +547,20 @@ async def test_room_sensor_without_humidity(hass: HomeAssistant, fake_hub):
         await hass.config_entries.async_unload(e.entry_id)
         await hass.async_block_till_done()
 
+
+async def test_outdoor_probe_on_the_water_sensor(hass: HomeAssistant, entry, fake_hub):
+    """A DS18B20 assigned 'outdoor' on the hub: its own temperature entity, unavailable while the hub has no value."""
+    await fake_hub.push(0x05, bytes([7, 0, 0]))
+    await fake_hub.push(0x10, struct.pack("<hh", 6543, 5212))              # older firmware: no outdoor entity
+    await _settle(hass, lambda: hass.states.get("sensor.heating_water_supply") is not None)
+    s = hass.states
+    assert s.get("sensor.heating_water_outdoor") is None
+    await fake_hub.push(0x10, struct.pack("<hhh", 6543, 5212, -350))
+    await _settle(hass, lambda: s.get("sensor.heating_water_outdoor") is not None)
+    out = s.get("sensor.heating_water_outdoor")
+    assert out.state == "-3.5" and out.attributes["device_class"] == "temperature"
+    await fake_hub.push(0x10, struct.pack("<hhh", 6543, 5212, 0x7FFF))     # the probe did not answer / was unassigned
+    await _settle(hass, lambda: s.get("sensor.heating_water_outdoor").state == "unavailable")
+    assert s.get("sensor.heating_water_supply").state == "65.4"
+    await fake_hub.push(0x10, struct.pack("<hhh", 6543, 5212, -410))
+    await _settle(hass, lambda: s.get("sensor.heating_water_outdoor").state == "-4.1")

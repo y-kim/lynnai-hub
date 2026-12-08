@@ -48,7 +48,7 @@
       var h = '<table style="border-collapse:collapse;margin:10px 0 4px"><tr style="color:#888;font-size:13px">' + td +
         'DS18B20 선</td>' + td + '</td>' + td + '허브 보드</td></tr>';
       rows.forEach(function (r) { h += '<tr>' + td + r[0] + '</td>' + td + '→</td>' + td + '<b>' + r[1] + '</b></td></tr>'; });
-      box.innerHTML = h + '</table><p class=muted style="margin:0 0 6px">두 프로브의 같은 색 선끼리 묶어 잇습니다. 저항은 하나면 됩니다.</p>';
+      box.innerHTML = h + '</table><p class=muted style="margin:0 0 6px">프로브가 여럿이면 같은 색 선끼리 묶어 잇습니다(실외용도 같은 세 선에). 저항은 하나면 됩니다 — 선이 길면 2.2kΩ.</p>';
     }
     pin.addEventListener('input', draw);
     draw();

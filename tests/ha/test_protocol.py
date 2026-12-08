@@ -63,6 +63,16 @@ def test_room_pressure():
     assert r.pressure == 1013.1 and not hasattr(r, "altitude")
 
 
+def test_water_outdoor_probe():
+    w = p.decode_water(struct.pack("<hh", 6543, 5212))                        # older firmware: 4 bytes
+    assert (w.supply, w.ret, w.outdoor) == (65.4, 52.1, None)
+    w = p.decode_water(struct.pack("<hhh", 6543, 5212, -350))
+    assert (w.supply, w.ret, w.outdoor, w.delta) == (65.4, 52.1, -3.5, 13.3)
+    w = p.decode_water(struct.pack("<hhh", 0x7FFF, 0x7FFF, 120))              # an outdoor probe only
+    assert (w.supply, w.ret, w.outdoor) == (None, None, 1.2)
+    assert p.decode_water(struct.pack("<hhh", 6543, 5212, 0x7FFF)).outdoor is None
+
+
 def test_links_pairs_plugins():
     links = p.decode_links(bytes([6]) + bytes.fromhex("a1b2c3") + bytes([9]) + bytes.fromhex("d4e5f6"))
     assert links == {(6, "a1b2c3"), (9, "d4e5f6")}

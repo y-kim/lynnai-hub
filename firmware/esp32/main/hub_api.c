@@ -491,19 +491,22 @@ static esp_err_t state_get(httpd_req_t *req)
         httpd_resp_sendstr_chunk(req, ri);
         httpd_resp_sendstr_chunk(req, ",");
     }
-    {   /* 난방수 온도계(공급·환수, °C — 없는 쪽은 null). delta = 공급 − 환수 */
-        float ws, wr;
-        int wage;
-        if (hub_water_get(&ws, &wr, &wage)) {
-            char a[16] = "null", b[16] = "null", d[16] = "null";
+    {   /* 난방수·실외 온도계(공급·환수·실외, °C — 없는 쪽은 null). delta = 공급 − 환수 */
+        float ws = NAN, wr = NAN, wo = NAN;
+        int wage = 0, oage = 0;
+        bool hw = hub_water_get(&ws, &wr, &wage), ho = hub_water_outdoor(&wo, &oage);
+        if (hw || ho) {
+            char a[16] = "null", b[16] = "null", d[16] = "null", c[16] = "null";
             if (!isnan(ws)) snprintf(a, sizeof(a), "%.2f", ws);
             if (!isnan(wr)) snprintf(b, sizeof(b), "%.2f", wr);
             if (!isnan(ws) && !isnan(wr)) snprintf(d, sizeof(d), "%.2f", ws - wr);
-            CHUNK("\"water\":{\"supply\":%s,\"return\":%s,\"delta\":%s,\"age_s\":%d},", a, b, d, wage);
+            if (ho) snprintf(c, sizeof(c), "%.2f", wo);
+            CHUNK("\"water\":{\"supply\":%s,\"return\":%s,\"delta\":%s,\"outdoor\":%s,\"age_s\":%d},", a, b, d, c,
+                  hw ? wage : oage);
         } else {
             CHUNK("\"water\":null,");
         }
-        char wi[320];                               /* 센서 4개 + temps 면 300 B 가까이 */
+        char wi[420];                               /* 센서 4개 + roles + temps 면 400 B 가까이 */
         hub_water_info_json(wi, sizeof(wi));
         httpd_resp_sendstr_chunk(req, "\"water_plugin\":");   /* line(256 B)보다 길 수 있어 따로 */
         httpd_resp_sendstr_chunk(req, wi);
@@ -718,6 +721,10 @@ static esp_err_t metrics_get(httpd_req_t *req)
         if (hub_water_get(&ws, &wr, &wage) && wage < 600) {
             if (!isnan(ws)) CHUNK("# TYPE lynnai_water_supply_celsius gauge\nlynnai_water_supply_celsius %.2f\n", ws);
             if (!isnan(wr)) CHUNK("# TYPE lynnai_water_return_celsius gauge\nlynnai_water_return_celsius %.2f\n", wr);
+        }
+        float wo;
+        if (hub_water_outdoor(&wo, &wage) && wage < 600) {
+            CHUNK("# TYPE lynnai_water_outdoor_celsius gauge\nlynnai_water_outdoor_celsius %.2f\n", wo);
         }
     }
     {

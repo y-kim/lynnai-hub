@@ -1380,6 +1380,44 @@ msg(CMD.PLUGINS, string.char(1, 0, 0))
 msg(CMD.ROOM, string.pack("<i2i2", 2400, 4000))
 check(rcaps()["relativeHumidityMeasurement"] and not rcaps()["atmosphericPressureMeasurement"], "다시 만들면 본 것 기억도 새로")
 
+print("[실외 온도] 0x10 셋째 값(실외 프로브) → '실외 온도' 기기(lynnai-outdoor), 빠지면 오프라인, 노출·고장은 난방수와 같이")
+reset()
+msg(CMD.PLUGINS, string.char(4, 0, 0))
+local function ot() local v = lastv("outdoor", "main", "temperature"); return type(v) == "table" and v.value or v end
+msg(CMD.WATER, string.pack("<i2i2", 6543, 5212))                        -- 옛 펌웨어(4바이트)
+check(driver._children["water"] ~= nil and driver._children["outdoor"] == nil, "옛 프레임 → 난방수만, 실외 기기 없음")
+msg(CMD.WATER, string.pack("<i2i2i2", 6543, 5212, 0x7FFF))
+check(driver._children["outdoor"] == nil, "실외 0x7FFF(안 정함) → 실외 기기 안 만듦")
+msg(CMD.WATER, string.pack("<i2i2i2", 6543, 5212, -350))
+local od = driver._children["outdoor"]
+check(od ~= nil and created["outdoor"].profile == "lynnai-outdoor", "실외 값이 오면 기기 생김(lynnai-outdoor)")
+check(created["outdoor"].label:find("실외 온도", 1, true) ~= nil, "이름 '실외 온도'")
+check(ot() == -3.5 and od._online == true, "실외 −3.5°C, 온라인")
+check(wt("main") == 65.4 and wt("ret") == 52.1, "난방수는 그대로")
+msg(CMD.WATER, string.pack("<i2i2i2", 6543, 5212, 0x7FFF))              -- 실외 프로브가 안 읽힘
+check(driver._children["outdoor"] ~= nil and od._online == false, "실외가 빠지면 지우지 않고 오프라인")
+msg(CMD.WATER, string.pack("<i2i2i2", 6543, 5212, -410))
+check(od._online == true and ot() == -4.1, "다시 오면 온라인 · −4.1°C")
+msg(CMD.PLUGINS, string.char(4, 4, 0))
+check(od._online == false, "고장(4) → 실외도 오프라인")
+msg(CMD.PLUGINS, string.char(4, 0, 0))
+check(od._online == true, "고장 풀림 → 온라인")
+expose(0x7FFFFFFF & ~(1 << 28), {})
+check(driver._children["outdoor"] == nil, "노출 끔(비트 28) → 실외 기기도 지움")
+expose(0x7FFFFFFF, {})
+check(driver._children["outdoor"] ~= nil, "노출 다시 켬 → 다시 생김")
+msg(CMD.PLUGINS, string.char(0, 0, 0))
+check(driver._children["outdoor"] == nil and driver._children["water"] == nil, "플러그인 끔 → 둘 다 지움")
+msg(CMD.PLUGINS, string.char(4, 0, 0))
+msg(CMD.WATER, string.pack("<i2i2i2", 6543, 5212, 0x7FFF))
+check(driver._children["outdoor"] == nil, "다시 켠 뒤 실외 값이 없으면 실외 기기 안 만듦(옛 기억 지움)")
+reset()
+msg(CMD.PLUGINS, string.char(4, 0, 0))
+msg(CMD.WATER, string.pack("<i2i2i2", 0x7FFF, 0x7FFF, 120))              -- 실외 프로브 하나만 단 허브
+check(driver._children["outdoor"] ~= nil and driver._children["water"] == nil, "실외만 → 실외 기기만(빈 난방수 기기 없음)")
+check(ot() == 1.2, "실외 1.2°C")
+
+
 print("[불꽃] 상태 글 🔥 는 타는 항목 뒤: 보일러 실제 연소(니블 8 난방·9 온수), 방 밸브 열림(stat 0x40)")
 do
   local F06B = "10110000003c041001800fff00000550"

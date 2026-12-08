@@ -1,4 +1,5 @@
-"""Sensors wired to the hub (room temperature/humidity/pressure, gas meter, heating water), the boiler's gas bill and the hub's own status."""
+"""Sensors wired to the hub (room temperature/humidity/pressure, gas meter, heating water and outdoor probes), the boiler's gas
+bill and the hub's own status."""
 
 from __future__ import annotations
 
@@ -71,6 +72,13 @@ SENSORS = (
         suggested_display_precision=1,
         value=lambda hub: hub.water.delta if hub.water else None,
     ),
+    # A probe of the same plugin assigned "outdoor" on the hub (hub v1.4+). Unavailable while the hub has no value for it.
+    LynnaiSensorDescription(
+        key="water_outdoor", plugin="water", bit=p.PLUGIN_WATER,
+        device_class=SensorDeviceClass.TEMPERATURE, native_unit_of_measurement=UnitOfTemperature.CELSIUS,
+        state_class=SensorStateClass.MEASUREMENT, suggested_display_precision=1,
+        value=lambda hub: hub.water.outdoor if hub.water else None,
+    ),
     # The meter total feeds Home Assistant's energy dashboard (gas consumption). 'total' with last_reset (not
     # total_increasing): setting the meter reading on the hub jumps the number without gas flowing, and that jump must
     # not be counted as use — the hub object notes the moment (gas_reset) and the sensor reports it as last_reset.
@@ -114,7 +122,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: LynnaiConfigEntry, async
             # only what the hub has sent: a sensor without humidity (e.g. MPL3115A2) or pressure (SHT31), older firmware
             if d.plugin == "room" and d.key != "temperature" and d.value(hub) is None:
                 continue
-            if d.plugin == "water" and d.value(hub) is None:          # one probe only: no other side, no difference
+            if d.key == "water_outdoor":                              # once an outdoor value came (then kept, unavailable)
+                if not hub.outdoor_seen:
+                    continue
+            elif d.plugin == "water" and d.value(hub) is None:        # one probe only: no other side, no difference
                 continue
             out.append(HubSensor(hass, hub, entry.entry_id, d))
         if hub.mode is not None:
@@ -137,6 +148,12 @@ class HubSensor(PluginEntity, SensorEntity):
     def __init__(self, hass: HomeAssistant, hub: LynnaiHub, entry_id: str, description: LynnaiSensorDescription) -> None:
         super().__init__(hass, hub, entry_id, description.plugin, description.bit, description.key)
         self.entity_description = description
+
+    @property
+    def available(self) -> bool:
+        if self.entity_description.key == "water_outdoor" and self.native_value is None:
+            return False
+        return super().available
 
     @property
     def native_value(self) -> float | None:

@@ -46,6 +46,7 @@ class LynnaiHub:
         self.room: p.RoomSensorState | None = None
         self.freeze: p.FreezeState | None = None                # freeze protection run by the hub (hub v1.4)
         self.water: p.WaterState | None = None                  # heating water supply/return (hub plugin "water")
+        self.outdoor_seen = False                               # the water plugin sent an outdoor probe value (hub v1.4)
         self.gas: p.GasState | None = None
         self.bill: p.BillState | None = None                    # this billing period's gas and estimated bill (hub v1.0)
         self.plugins = p.PluginState()
@@ -142,11 +143,14 @@ class LynnaiHub:
             old = self.water
             # A probe that does not answer this time keeps its last value (the hub sends 0x7FFF for it). With a single
             # probe installed (the hub's "order" setting says supply or return) the other side simply never comes.
+            # The outdoor probe (hub v1.4+) is not kept: its entity goes unavailable while the hub has no value for it.
             if old:
                 water = p.WaterState(water.supply if water.supply is not None else old.supply,
-                                     water.ret if water.ret is not None else old.ret)
-            # a side seen for the first time (a second probe added) needs its entities
-            new = old is None or (old.supply is None) != (water.supply is None) or (old.ret is None) != (water.ret is None)
+                                     water.ret if water.ret is not None else old.ret, water.outdoor)
+            # a side seen for the first time (a second probe added, an outdoor probe assigned) needs its entities
+            new = (old is None or (old.supply is None) != (water.supply is None) or (old.ret is None) != (water.ret is None)
+                   or (water.outdoor is not None and not self.outdoor_seen))
+            self.outdoor_seen = self.outdoor_seen or water.outdoor is not None
             self.water = water
         elif cmd == p.CMD_GAS:
             new = self.gas is None

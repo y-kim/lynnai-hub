@@ -1,0 +1,15 @@
+name: lynnai-outdoor
+# 실외 온도(허브 플러그인 'water' 에 단 DS18B20 하나를 허브 관리 화면에서 '실외'로 정한 것).
+# 앱이 기록 그래프를 그리게 표준 temperatureMeasurement 를 쓴다(전용 capability 는 그래프가 안 나온다 — lynnai-water 참고).
+# 범주: 센서 범주(TempSensor·TempHumiditySensor 등)면 스마트싱스가 집 온도(실내 평균)에 넣어 버린다(난방수 '우리집 60도').
+# 바깥 온도라 WeatherStation(날씨 관측 기기)으로 둔다 — 실내 센서가 아니니 집 온도에 안 섞일 것으로 보지만 실기로는
+# 아직 확인하지 않았다. 섞이면 난방수처럼 센서가 아닌 범주(Others 등)로 바꾼다.
+components:
+  - id: main
+    capabilities:
+      - id: temperatureMeasurement
+        version: 1
+      - id: refresh
+        version: 1
+    categories:
+      - name: WeatherStation

@@ -42,7 +42,8 @@ CMD_LABELS = 0x0E    # hub labels: ([kind][mac3][len][utf8 label]) * n — floor
 CMD_BILL = 0x0F      # this billing period's gas: [basis 1 meter|2 boiler][litres u32][estimated bill, won u32]; [0] = unknown
 CMD_FREEZE = 0x11    # freeze protection: [bits 1 on 2 freezing 4 outdoor known][outdoor s16][24 h low s16] 1/100 °C, 0x7FFF
                      # unknown, [act °C][protect °C][n]([9][mac 3][a0 1-7]) * n rooms being protected (hub v1.4)
-CMD_WATER = 0x10     # heating water sensor (DS18B20 x2): [supply s16][return s16] 1/100 °C, 0x7FFF = that probe missing
+CMD_WATER = 0x10     # heating water sensor (DS18B20): [supply s16][return s16]([outdoor s16] hub v1.4+) 1/100 °C,
+                     # 0x7FFF = that probe missing / not assigned
 
 KIND_BOILER = 6
 KIND_THERMOSTAT = 9
@@ -286,6 +287,7 @@ class WaterState:
 
     supply: float | None
     ret: float | None
+    outdoor: float | None = None        # a probe the hub was told is outdoors (hub v1.4+)
 
     @property
     def delta(self) -> float | None:
@@ -388,7 +390,12 @@ def decode_water(payload: bytes) -> WaterState | None:
     if len(payload) < 4:
         return None
     s100, r100 = struct.unpack_from("<hh", payload)
-    return WaterState(None if s100 == WATER_NONE else round(s100 / 100, 1), None if r100 == WATER_NONE else round(r100 / 100, 1))
+    o100 = struct.unpack_from("<h", payload, 4)[0] if len(payload) >= 6 else WATER_NONE
+
+    def deg(v: int) -> float | None:
+        return None if v == WATER_NONE else round(v / 100, 1)
+
+    return WaterState(deg(s100), deg(r100), deg(o100))
 
 
 def decode_alive(payload: bytes) -> float | None:

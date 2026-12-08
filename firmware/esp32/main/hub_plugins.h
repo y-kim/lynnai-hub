@@ -13,7 +13,7 @@
 
 #define PLUG_ROOM  0x01     /* 온습도계(센서 종류는 설정에서 고름) */
 #define PLUG_GAS   0x02     /* 가스 계량기 리드 스위치 */
-#define PLUG_WATER 0x04     /* 난방수 온도계(DS18B20 두 개 — 공급·환수, hub_water.c) */
+#define PLUG_WATER 0x04     /* 난방수 온도계(DS18B20 — 센서마다 공급·환수·실외 역할, hub_water.c) */
 
 /* 플러그인이 등록하는 '즉시 동작'(재부팅 없음): 값 문자열 하나를 받아 처리. msg 에 결과 문구를 쓴다. */
 /* opt = 누른 버튼: ""(첫 버튼) 또는 "alt"(둘째 버튼 — hub_plugin_action_buttons 로 둔 경우) */

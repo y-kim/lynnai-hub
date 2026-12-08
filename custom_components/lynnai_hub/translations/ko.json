@@ -212,6 +212,9 @@
       "water_delta": {
         "name": "공급−환수 차이"
       },
+      "water_outdoor": {
+        "name": "실외"
+      },
       "outdoor_temperature": {
         "name": "바깥 온도"
       },

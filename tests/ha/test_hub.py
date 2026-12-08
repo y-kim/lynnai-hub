@@ -131,3 +131,13 @@ def test_room_pressure_keeps_its_last_value():
     assert (hub.room.temperature, hub.room.pressure) == (22.6, 1013.2)
     hub.handle_message(p.CMD_ROOM, struct.pack("<hh", 2270, 4000))                 # a 4-byte frame keeps them too
     assert hub.room.pressure == 1013.2
+
+
+def test_outdoor_probe_is_not_kept():
+    hub = LynnaiHub("X")
+    hub.handle_message(p.CMD_WATER, struct.pack("<hh", 6543, 5212))
+    assert not hub.outdoor_seen
+    hub.handle_message(p.CMD_WATER, struct.pack("<hhh", 6543, 5212, -350))
+    assert hub.outdoor_seen and hub.water.outdoor == -3.5
+    hub.handle_message(p.CMD_WATER, struct.pack("<hhh", 6543, 0x7FFF, 0x7FFF))
+    assert hub.outdoor_seen and hub.water.outdoor is None and hub.water.ret == 52.1   # return kept, outdoor not

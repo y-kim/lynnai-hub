@@ -212,6 +212,9 @@
       "water_delta": {
         "name": "Supply − return"
       },
+      "water_outdoor": {
+        "name": "Outdoor"
+      },
       "outdoor_temperature": {
         "name": "Outdoor temperature"
       },
