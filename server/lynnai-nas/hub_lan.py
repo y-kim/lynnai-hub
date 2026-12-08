@@ -1,6 +1,6 @@
 """
 hub_lan.py (대응 ESP32: hub_lan.c) -- SmartThings LAN Edge 드라이버가 붙는 통로. ESP32 펌웨어 hub_lan.c 의 파이썬 판.
-드라이버(edge-driver-lan)는 Zigbee 든 LAN 이든 같은 core.lua 를 쓰므로, 이 통로만 열면 그대로 붙는다.
+드라이버(edge-drivers/lynnai-hub-lan)는 Zigbee 든 LAN 이든 같은 core.lua 를 쓰므로, 이 통로만 열면 그대로 붙는다.
 
 찾기(SSDP): 239.255.255.250:1900 의 M-SEARCH(ST: urn:lynnai-com:device:hub:1 / ssdp:all)에
   HTTP/1.1 200 OK + LYNNAI-ID + LYNNAI-PORT 로 답한다.

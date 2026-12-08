@@ -589,10 +589,10 @@ python3 tools/hub_doctor.py --st               # SmartThings CLI 로 ST 기기 �
 ## 8. Edge 드라이버 배포 (개발자)
 
 ```sh
-smartthings edge:drivers:package edge-driver --channel <채널ID>       # 공개 채널 "LYNNAI Hub" = 9231d747-aeb6-45da-8436-22ac6161f531
+smartthings edge:drivers:package edge-drivers/lynnai-hub --channel <채널ID>  # 공개 채널 "LYNNAI Hub" = 9231d747-aeb6-45da-8436-22ac6161f531
 smartthings edge:drivers:install <드라이버ID> --hub <허브 전체 UUID> --channel <채널ID>
 smartthings edge:drivers:logcat <드라이버ID> --hub-address <허브IP>     # 드라이버 로그
-cd edge-driver/test && python3 run_sim.py                                # 하드웨어 없이 드라이버 시험(lupa 필요)
+cd edge-drivers/lynnai-hub/test && python3 run_sim.py                    # 하드웨어 없이 드라이버 시험(lupa 필요)
 ```
 
 - 허브 ID 는 전체 UUID 를 써야 합니다(앞부분만 쓰면 400 오류).
@@ -643,7 +643,7 @@ WSL 없이 Windows 에서 바로 빌드하는 방법입니다.
    ```
 
 4. **진단 스크립트**: `pip install pyserial` 후 `python tools\hub_doctor.py --serial COM3`.
-5. **Edge 드라이버를 Windows 에서 패키징**한다면: `edge-driver-lan/` 이 `edge-driver/` 의 파일을 심볼릭 링크로
+5. **Edge 드라이버를 Windows 에서 패키징**한다면: `edge-drivers/lynnai-hub-lan/` 이 `edge-drivers/lynnai-hub/` 의 파일을 심볼릭 링크로
    가리킵니다. Windows 개발자 모드를 켜고 `git config --global core.symlinks true` 를 한 뒤 클론해야 링크가
    살아 있습니다. 아니면 WSL·Linux 에서 패키징합니다.
 
@@ -661,5 +661,5 @@ WSL 없이 Windows 에서 바로 빌드하는 방법입니다.
 
 버전은 `X.Y` 형식입니다. 첫 배포는 `0.0`, **패치는 0.1씩**(0.0 → 0.1 → 0.2 …), **기능 추가는 1씩**(0.x → 1.0) 올립니다.
 
-Edge 드라이버도 같은 버전으로 냅니다. `edge-driver/config.yml` 과 `edge-driver-lan/config.yml` 의 `description` 끝에
+Edge 드라이버도 같은 버전으로 냅니다. `edge-drivers/lynnai-hub/config.yml` 과 `edge-drivers/lynnai-hub-lan/config.yml` 의 `description` 끝에
 같은 버전(예 `(v0.1)`)을 적고 공개 채널에 다시 올립니다.

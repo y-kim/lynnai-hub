@@ -10,7 +10,7 @@ cd "$(dirname "$0")"
 if [ "$1" = release ]; then
     # 릴리즈는 커밋된 코드로만: 펌웨어 버전은 빌드 때의 git describe 라, 고친 채 구우면 같은 "vX.Y" 표시에
     # 내용이 다른 이미지가 나온다(검증할 수 없음)
-    if [ -n "$(git status --porcelain --untracked-files=no -- . ../../edge-driver ../../edge-driver-lan 2>/dev/null)" ]; then
+    if [ -n "$(git status --porcelain --untracked-files=no -- . ../../edge-drivers/lynnai-hub ../../edge-drivers/lynnai-hub-lan 2>/dev/null)" ]; then
         echo "커밋 안 된 변경이 있습니다 — 릴리즈는 깨끗한 트리에서만(git status 확인)" >&2
         exit 1
     fi

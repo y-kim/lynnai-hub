@@ -113,5 +113,5 @@ pytest                      # 저장소 루트에서. 가짜 허브(tests/ha/con
 ```
 
 프로토콜은 `custom_components/lynnai_hub/protocol.py` 맨 위에, 허브 쪽 구현은 `firmware/esp32/main/hub_lan.c` 와
-`server/lynnai-nas/hub_lan.py` 에 있습니다. 상태 해독과 명령은 SmartThings 드라이버(`edge-driver/src/core.lua`)와 같아야
+`server/lynnai-nas/hub_lan.py` 에 있습니다. 상태 해독과 명령은 SmartThings 드라이버(`edge-drivers/lynnai-hub/src/core.lua`)와 같아야
 합니다 — 한쪽을 고치면 다른 쪽도 고칩니다.

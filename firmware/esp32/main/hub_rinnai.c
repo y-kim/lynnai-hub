@@ -915,7 +915,7 @@ static bool token_ok(const char *s, int n, int max)
 /* 기기에 보내도 되는 쓰기 코드(드라이버가 쓰는 것, 실기로 확인한 것). 새 기능은 여기에 더한다.
  *   80 전원  b1 난방  b3 외출  b4 난방 방식  d1 온수 온도  df (d1 과 같이)  d2 난방수 온도  d4 실내 온도
  *   a0 각방 번호  96 예약 켜기  97 예약 간격  da 시간 난방 분(1시간에 N분, 린나이 앱 5·10·20…60) */
-/* 드라이버(edge-driver/src/core.lua)가 보내는 코드와 같아야 한다 — 드라이버 시험(sim.lua)이 이 줄을 읽어 대조한다 */
+/* 드라이버(edge-drivers/lynnai-hub/src/core.lua)가 보내는 코드와 같아야 한다 — 드라이버 시험(sim.lua)이 이 줄을 읽어 대조한다 */
 static bool code_allowed(const char *c)
 {
     static const char *const OK[] = { "80", "b1", "b3", "b4", "b6", "d1", "d7", "df", "d2", "d4", "a0", "96", "97", "da" };

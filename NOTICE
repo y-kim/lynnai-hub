@@ -18,7 +18,7 @@ mbedTLS; for those binaries the GPL-3.0 terms apply and the corresponding source
 tag plus the component versions pinned in its `firmware/esp32/dependencies.lock`. This note is information, not legal
 advice.
 
-`edge-driver-temp-humidity/` is a modified copy of the SmartThings `zigbee-humidity-sensor` Edge driver
+`edge-drivers/temp-humidity/` is a modified copy of the SmartThings `zigbee-humidity-sensor` Edge driver
 (SmartThingsCommunity/SmartThingsEdgeDrivers, Copyright SmartThings, Inc.) and stays under the Apache-2.0 license
 (its own `LICENSE` file); changed files say so in their header.
 

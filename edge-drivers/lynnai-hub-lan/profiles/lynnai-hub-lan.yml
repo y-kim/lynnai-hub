@@ -1,6 +1,6 @@
 name: lynnai-hub-lan
 # 화면 구성(vid): 기기 목록에는 짧은 글(boilerStatus), 상세 화면 "상태" 칸에는 까닭까지 적은 글(roomStatus).
-# 원본은 ../edge-driver/presentations/lynnai-hub-lan.device-config.json (Zigbee 쪽 lynnai-hub 와 같이 고칠 것)
+# 원본은 ../lynnai-hub/presentations/lynnai-hub-lan.device-config.json (Zigbee 쪽 lynnai-hub 와 같이 고칠 것)
 metadata:
   mnmn: SmartThingsCommunity
   vid: 7a4c3276-855e-3b7e-865e-eb41038d03a1

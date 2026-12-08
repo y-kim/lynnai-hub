@@ -16,7 +16,7 @@ The hub relays the Rinnai devices' cloud link and forwards what it sees:
     us -> hub   0x00 request  text: "f06@<mac> b1=1", "f09@<mac> a0=7,d4=17", "refresh"
 
 kind 6 (f06) is a boiler controller, kind 9 (f09) a room thermostat controller with up to seven rooms.
-This mirrors edge-driver/src/core.lua, the SmartThings driver that speaks the same protocol.
+This mirrors edge-drivers/lynnai-hub/src/core.lua, the SmartThings driver that speaks the same protocol.
 """
 
 from __future__ import annotations

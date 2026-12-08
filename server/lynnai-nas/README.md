@@ -14,7 +14,7 @@ ESP32 허브 없이 NAS(도커) 하나로 린나이 보일러·각방 조절기�
            ──HTTP /key/server─▶ NAS(:80)    진짜 클라우드로 다시 물어 전달(정상 응답은 기기별로 저장)
            ──MQTT/TLS────────▶ NAS(:8883)  기기 TLS 종단 → 진짜 린나이 클라우드로 중계(앱 그대로)
                                             지나가는 상태를 읽고 SmartThings 명령을 끼워 넣음
-SmartThings ◀─SSDP + TCP──────  NAS(:8484)  LAN Edge 드라이버(edge-driver-lan)가 그대로 붙음
+SmartThings ◀─SSDP + TCP──────  NAS(:8484)  LAN Edge 드라이버(edge-drivers/lynnai-hub-lan)가 그대로 붙음
 서버 기록   ◀─/api/v1/state·/metrics─ NAS(:80)  lynnai-hub-watch·Prometheus (ESP32 와 같은 형식)
 브라우저   ──/devices────────▶ NAS(:80)    후보로 보인 기기를 승인(등록)·삭제
 ```
@@ -82,7 +82,7 @@ ESP32 허브와 같은 규칙이다. proxy 모드에서 클라우드 쪽이 두 
 7. 승인한 기기 전원을 **한 번 더** 껐다 켠다. 기기는 DNS 를 다시 물을 때부터 NAS 로 온다(승인만 해서는 바로 안 옮겨 온다).
 8. `.env` 에 `LAN_PAIR=1` 을 넣고 다시 띄운다(`up -d`). 시작 후 600초 동안만 새 LAN 드라이버를 등록한다
    (첫 설치도 같음 — 집 LAN 의 아무 기기나 먼저 붙어 등록되지 않게. ESP32 의 버튼 페어링 창과 같은 뜻).
-9. 그 사이 SmartThings 앱에서 "기기 추가 → 주변 검색" → `edge-driver-lan`(LYNNAI Hub (LAN))이 NAS 를 찾아 붙는다.
+9. 그 사이 SmartThings 앱에서 "기기 추가 → 주변 검색" → `edge-drivers/lynnai-hub-lan`(LYNNAI Hub (LAN))이 NAS 를 찾아 붙는다.
    등록이 끝나면 `.env` 에서 `LAN_PAIR` 를 지우고 다시 띄운다(켜 두면 재시작마다 600초 열림).
    등록 안 된 드라이버는 `denied` 를 받는다(1초 늦게). 토큰은 `data/lan_tokens.json`(최대 4개, 넘으면 오래된 것부터).
 

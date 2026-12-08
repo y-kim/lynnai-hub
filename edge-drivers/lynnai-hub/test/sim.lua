@@ -715,7 +715,7 @@ check(jsw:find("f06@a1b2c3 d7=", 1, true) and jsw:find("f06@a1b2c3 b6=", 1, true
 local allowed, src = {}, nil
 do
   local dir = (arg and arg[0] or "sim.lua"):match("^(.*)[/\\]") or "."
-  local f = io.open(dir .. "/../../firmware/esp32/main/hub_rinnai.c")
+  local f = io.open(dir .. "/../../../firmware/esp32/main/hub_rinnai.c")
   if f then src = f:read("a"); f:close() end
 end
 local okline = src and src:match("code_allowed.-OK%[%]%s*=%s*(%b{})")

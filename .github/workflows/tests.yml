@@ -28,7 +28,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install lupa
-      - run: python edge-driver/test/run_sim.py
-      - run: python edge-driver-lan/test/run_lan_auth.py
+      - run: python edge-drivers/lynnai-hub/test/run_sim.py
+      - run: python edge-drivers/lynnai-hub-lan/test/run_lan_auth.py
       - run: python server/lynnai-nas/test_commands.py
       - run: python server/lynnai-nas/test_fallback.py

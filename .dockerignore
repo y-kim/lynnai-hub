@@ -7,7 +7,7 @@
 **/__pycache__/
 .git/
 firmware/
-edge-driver*/
+edge-drivers/
 docs/
 images/
 tools/
