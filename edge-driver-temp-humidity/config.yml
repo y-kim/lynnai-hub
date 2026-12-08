@@ -1,0 +1,6 @@
+name: 'Zigbee Temp/Humidity (Indoor/Outdoor)'
+packageKey: 'outdoor.zigbee.temphumidity'
+permissions:
+  zigbee: {}
+description: "Zigbee temperature/humidity sensors with an Indoor/Outdoor setting. Outdoor sensors are not counted in home temperature. (v0.6)"
+vendorSupportInformation: "https://support.smartthings.com"

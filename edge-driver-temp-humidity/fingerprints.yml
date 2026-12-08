@@ -1,0 +1,59 @@
+# Generic fingerprints only - temperature+humidity (the two from the stock driver), temperature only and
+# humidity only, each with or without battery. No manufacturer/model entries. They are needed because SmartThings only lets a device switch to a driver
+# whose fingerprints match it. Newly paired devices that fall through to a generic match start on an
+# '-indoor' profile (same category as the stock driver); setting the 'Placement' preference to Outdoor
+# moves them to the outdoor profile of the same base name (WeatherStation).
+zigbeeGeneric:
+  - id: "HumidityTempGeneric"
+    deviceLabel: Multipurpose Sensor
+    deviceIdentifiers:
+      - 0x0302
+    clusters:
+      server:
+        - 0x0402 # Temperature Measurement Cluster
+        - 0x0405 # Relative Humidity Measurement Cluster
+    deviceProfileName: humidity-temperature-indoor
+  - id: "HumidityTempBatteryGeneric"
+    deviceLabel: Multipurpose Sensor
+    deviceIdentifiers:
+      - 0x0302
+    clusters:
+      server:
+        - 0x0001 # PowerConfiguration
+        - 0x0402 # Temperature Measurement Cluster
+        - 0x0405 # Relative Humidity Measurement Cluster
+    deviceProfileName: humidity-temp-battery-indoor
+  - id: "TempGeneric"
+    deviceLabel: Temperature Sensor
+    deviceIdentifiers:
+      - 0x0302
+    clusters:
+      server:
+        - 0x0402 # Temperature Measurement Cluster
+    deviceProfileName: temperature-indoor
+  - id: "TempBatteryGeneric"
+    deviceLabel: Temperature Sensor
+    deviceIdentifiers:
+      - 0x0302
+    clusters:
+      server:
+        - 0x0001 # PowerConfiguration
+        - 0x0402 # Temperature Measurement Cluster
+    deviceProfileName: temperature-battery-indoor
+  - id: "HumidityGeneric"
+    deviceLabel: Humidity Sensor
+    deviceIdentifiers:
+      - 0x0302
+    clusters:
+      server:
+        - 0x0405 # Relative Humidity Measurement Cluster
+    deviceProfileName: humidity-indoor
+  - id: "HumidityBatteryGeneric"
+    deviceLabel: Humidity Sensor
+    deviceIdentifiers:
+      - 0x0302
+    clusters:
+      server:
+        - 0x0001 # PowerConfiguration
+        - 0x0405 # Relative Humidity Measurement Cluster
+    deviceProfileName: humidity-battery-indoor

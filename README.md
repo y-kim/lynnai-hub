@@ -119,6 +119,7 @@ Assistant over LAN. **[More in English ↓](#english)**
 | `firmware/esp32/` | **ESP32-C6 허브 펌웨어**(ESP-IDF v5.5): 허브 AP·DNS·TLS 중계/단독 브로커·Zigbee·LAN·관리 화면·API·센서·진단 |
 | `edge-driver/` | 스마트싱스 Edge 드라이버(Zigbee). 공통 로직 `src/core.lua`, 하드웨어 없는 시험 `test/` |
 | `edge-driver-lan/` | 같은 코어를 쓰는 LAN 드라이버(SSDP + TCP 8484) |
+| `edge-driver-temp-humidity/` | 허브와 별개인 Zigbee 온습도계 드라이버: 기기마다 실내/실외 설정, 실외는 앱의 집 온도에서 빠짐(스마트싱스 기본 드라이버 수정판, Apache-2.0) |
 | `docs/` | 설치·운영 안내: [ESP32 허브](docs/esp32-hub.md), [NAS 허브](docs/nas-hub.md) · [린나이 클라우드 API 규약](docs/rinnai-api.md) |
 | `tools/hub_doctor.py` | PC 에서 허브 고장 진단(API · 스마트싱스 CLI · USB 시리얼) |
 | `server/lynnai-nas/` | ESP32 없이 **NAS 도커**로 같은 일을 하는 LAN 전용 허브(파이썬 판, 프록시/단독). 집 네트워크의 DNS 서버를 바꿔야 합니다 — [docs/nas-hub.md](docs/nas-hub.md) |
@@ -226,6 +227,7 @@ Conditions and exceptions are in [docs/esp32-hub.md](docs/esp32-hub.md) (Korean)
 | `firmware/esp32/` | **ESP32-C6 hub firmware** (ESP-IDF v5.5): hub AP, DNS, TLS relay / standalone broker, Zigbee, LAN, admin page, API, sensors, diagnostics |
 | `edge-driver/` | SmartThings Edge driver (Zigbee). Shared logic in `src/core.lua`, hardware-free tests in `test/` |
 | `edge-driver-lan/` | LAN driver using the same core (SSDP + TCP 8484) |
+| `edge-driver-temp-humidity/` | Standalone Zigbee temperature/humidity driver (not tied to the hub): per-device Indoor/Outdoor setting, outdoor sensors left out of the app's home temperature (modified stock SmartThings driver, Apache-2.0) |
 | `custom_components/lynnai_hub/` | Home Assistant custom integration |
 | `docs/` | Guides: [ESP32 hub](docs/esp32-hub.md), [NAS hub](docs/nas-hub.md) · [Rinnai cloud API notes](docs/rinnai-api.md) (Korean) |
 | `tools/hub_doctor.py` | Hub diagnostics from a PC (API · SmartThings CLI · USB serial) |
