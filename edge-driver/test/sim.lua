@@ -1296,23 +1296,36 @@ state(9, "d4e5f6", f09_watch({ 0x81 | 0x10, 11 }, { 0x81, 21 }, { 0x81, 22 }))
 check(rw("cold") == "normal", "외출로 바꾸면 경고 풀림")
 
 print("[동파 방지] 허브의 0x11 → 방 상태의 '동파 방지'(켰을 때만 보임)")
-local function fz(flags, now, min, rooms)
-  local b = string.pack("<Bi2i2BBB", flags, now, min, 5, 10, #rooms)
+local function fz(flags, now, min, rooms, on_c, set_c, out_c)   -- out_c: 방 목록 뒤 바깥 조건(s8), nil 이면 옛 허브처럼 안 붙임
+  local b = string.pack("<Bi2i2BBB", flags, now, min, on_c or 5, set_c or 10, #rooms)
   for _, r in ipairs(rooms) do b = b .. string.char(9) .. mac3(r[1]) .. string.char(r[2]) end
+  if out_c then b = b .. string.pack("<i1", out_c) end
   msg(0x11, b)
 end
+local function fzs() return core._freeze_of(hub) end
 check(not bw._caps.rooms["connectbook02461.freezeGuard"], "0x11 전(옛 허브) → 동파 방지 칸 없음")
 fz(0, 0x7FFF, 0x7FFF, {})
 check(not bw._caps.rooms["connectbook02461.freezeGuard"], "허브에서 꺼짐 → 칸 없음")
 fz(1 | 4, 760, 650, {})
 check(bw._caps.rooms["connectbook02461.freezeGuard"], "켜짐 → 칸 생김")
-check(rw("guard") == "idle" and rw("detail") == "영상 — 쉼 · 바깥 7.6°C · 1시간 뒤 6.5°C", "영상: " .. tostring(rw("detail")))
+check(rw("guard") == "idle" and rw("detail") == "대기", "바깥 조건 아님 → '대기'만(온도·바깥 온도 없이): " .. tostring(rw("detail")))
 fz(1 | 2 | 4, -120, -650, {})
-check(rw("guard") == "ready" and rw("detail"):find("^영하 — 5°C 이하면 10°C 로 보호 · 바깥 −1.2°C · 1시간 뒤 −6.5°C") ~= nil, "영하 대기: " .. tostring(rw("detail")))
+check(rw("guard") == "ready" and rw("detail") == "보호 가능", "바깥 조건 맞음 → '보호 가능'만: " .. tostring(rw("detail")))
 fz(1 | 2 | 4, -120, -650, { { "d4e5f6", 7 }, { "d4e5f6", 1 } })
-check(rw("guard") == "active" and rw("detail"):find("^보호 중: 거실 · 방1 · ") ~= nil, "보호 중: " .. tostring(rw("detail")))
+check(rw("guard") == "active" and rw("detail") == "보호 중: 거실 · 방1", "보호 중 → 방 이름만: " .. tostring(rw("detail")))
 fz(1 | 2, 0x7FFF, 0x7FFF, {})
-check(rw("detail") == "영하 — 5°C 이하면 10°C 로 보호 · 바깥 온도 모름 — 영하로 침", "날씨 모름: " .. tostring(rw("detail")))
+check(rw("guard") == "ready" and rw("detail") == "보호 가능", "바깥 온도 모름(허브가 조건 맞음으로 침) → '보호 가능': " .. tostring(rw("detail")))
+check(fzs().out_c == 0, "방 목록 뒤 바이트 없음(옛 허브) → 바깥 조건 0")
+fz(1 | 2 | 4, 760, 650, {}, 5, 10, 30)
+check(fzs().out_c == 30 and rw("guard") == "ready" and rw("detail") == "보호 가능", "바깥 조건 30(늘) → 영상이어도 '보호 가능'")
+fz(1 | 2 | 4, -120, -650, { { "d4e5f6", 7 } }, 5, 10, -5)
+check(fzs().out_c == -5 and #fzs().rooms == 1 and fzs().rooms[1].a0 == 7, "방 목록 뒤 바깥 조건 −5(s8) — 방 목록은 그대로")
+check(rw("detail") == "보호 중: 거실", "보호 중(바깥 조건 바이트 있음): " .. tostring(rw("detail")))
+fz(1 | 4, 760, 650, {}, 5, 10, 3)
+check(fzs().out_c == 3 and rw("guard") == "idle" and rw("detail") == "대기", "바깥 조건 3°C, 아직 아님 → '대기'")
+for _, attr in ipairs({ "detail", "coldRooms" }) do
+  check(not tostring(rw(attr)):find("1시간", 1, true) and not tostring(rw(attr)):find("°C", 1, true), "방 상태 글에 온도·1시간 뒤 없음: " .. attr)
+end
 fz(0, 0x7FFF, 0x7FFF, {})
 check(not bw._caps.rooms["connectbook02461.freezeGuard"], "다시 끄면 칸 숨김")
 
@@ -1322,7 +1335,7 @@ check(rw("cold") == "alert", "기본(30) → 바깥과 상관없이 경고")
 bw.preferences = { coldTemp = 10, coldOutdoor = 0 }
 fz(4, 760, 650, {})                                                     -- 동파 방지는 꺼짐이어도 바깥 온도는 옴
 core.info_changed(nil, bw)
-check(rw("cold") == "normal" and rw("coldRooms") == "없음 (바깥 6.5°C — 0°C 초과라 쉼)", "지금 7.6·1시간 뒤 6.5°C > 0°C → 쉼(낮은 쪽 표시): " .. tostring(rw("coldRooms")))
+check(rw("cold") == "normal" and rw("coldRooms") == "없음", "지금 7.6·1시간 뒤 6.5°C > 0°C → 쉼, 글은 '없음'만: " .. tostring(rw("coldRooms")))
 fz(4, -50, -50, {})
 check(rw("cold") == "alert" and rw("coldRooms") == "방1 9°C", "바깥 −0.5°C → 경고")
 fz(4, 50, 50, {})
@@ -1333,6 +1346,54 @@ fz(0, 0x7FFF, 0x7FFF, {})
 check(rw("cold") == "alert", "바깥 온도 모름 → 조건 없이 경고")
 fz(4, 150, -20, {})
 check(rw("cold") == "alert", "지금 1.5°C 라도 1시간 뒤 −0.2°C → 경고")
+
+print("[바깥 지금만] 0x11 의 지금·1시간 뒤는 따로(0x7FFF 모름), 비트 8 = 지금 값이 허브의 실외 센서")
+fz(1 | 2 | 4 | 8, -120, 0x7FFF, {})                                     -- 실외 센서만, 날씨 없음
+check(rw("detail") == "보호 가능" and fzs().sensor and fzs().now == -1.2 and fzs().next == nil, "센서 값만 → 지금 −1.2°C, 1시간 뒤 모름(327.67 아님): " .. tostring(rw("detail")))
+check(rw("cold") == "alert" and rw("coldRooms") == "방1 9°C", "바깥 조건: 아는 지금(−1.2°C ≤ 0°C)만으로 → 경고")
+fz(4 | 8, 150, 0x7FFF, {})
+check(rw("cold") == "normal" and rw("coldRooms") == "없음", "지금 1.5°C 만 앎 → 쉼('없음'만): " .. tostring(rw("coldRooms")))
+fz(1, 0x7FFF, -20, {})                                                  -- 지금은 모르고 1시간 뒤만
+check(rw("cold") == "alert", "1시간 뒤 −0.2°C 만 앎 → 경고")
+fz(4, 0x7FFF, 0x7FFF, {})                                               -- 비트 4 인데 값이 0x7FFF → 모름(327.67°C 로 읽지 않음)
+check(fzs().now == nil and fzs().next == nil and rw("cold") == "alert", "둘 다 0x7FFF → 바깥 모름, 조건 없이 경고")
+
+print("[동파 방지 설정] 보일러 설정 화면(freezeEnable·freezeOn·freezeSet) → 바뀐 것만 'hub freeze_*=' 하나씩")
+fz(1 | 4, 760, 650, {}, 7, 12)
+check(fzs().on_c == 7 and fzs().set_c == 12 and rw("detail") == "대기", "개입·보호 온도는 읽되 글엔 상태만: " .. tostring(rw("detail")))
+local FZP = { coldTemp = 10, coldOutdoor = 0, freezeEnable = false, freezeOn = 5, freezeSet = 10, freezeOutdoor = 0 }
+local function fzpref(old, new)
+  local o, n = {}, {}
+  for k, v in pairs(FZP) do o[k], n[k] = v, v end
+  for k, v in pairs(old or {}) do o[k] = v end
+  for k, v in pairs(new or {}) do n[k] = v end
+  bw.preferences = n
+  sent_cmds = {}
+  core.info_changed(nil, bw, "infoChanged", { old_st_store = { preferences = o } })
+  local out = {}
+  for _, c in ipairs(sent_cmds) do if c:find("freeze", 1, true) then out[#out + 1] = c end end
+  return table.concat(out, ";")
+end
+check(fzpref(nil, { freezeEnable = true }) == "hub freeze_en=1", "켜기 → hub freeze_en=1 하나만")
+check(fzpref({ freezeEnable = true }, { freezeEnable = false }) == "hub freeze_en=0", "끄기 → hub freeze_en=0")
+check(fzpref(nil, { freezeOn = 7 }) == "hub freeze_on=7", "개입 온도 5→7 → hub freeze_on=7 하나만")
+check(fzpref(nil, { freezeSet = 12 }) == "hub freeze_set=12", "보호 온도 10→12 → hub freeze_set=12 하나만")
+check(fzpref(nil, { freezeOutdoor = -3 }) == "hub freeze_out=-3", "바깥 조건 0→−3 → hub freeze_out=-3 하나만")
+check(fzpref({ freezeOutdoor = -3 }, { freezeOutdoor = 30 }) == "hub freeze_out=30", "바깥 조건 30(늘) → hub freeze_out=30")
+check(fzpref(nil, nil) == "", "아무것도 안 바뀜 → 안 보냄")
+check(fzpref(nil, { coldTemp = 12 }) == "", "다른 설정(coldTemp)만 바뀜 → 동파 요청 없음")
+sent_cmds = {}
+bw.preferences = { coldTemp = 10, coldOutdoor = 0, freezeEnable = false, freezeOn = 5, freezeSet = 10 }
+core.info_changed(nil, bw, "infoChanged", { old_st_store = { preferences = { coldTemp = 10, coldOutdoor = 0 } } })
+local any0 = false; for _, c in ipairs(sent_cmds) do if c:find("freeze", 1, true) then any0 = true end end
+check(not any0, "옛 값이 없으면(드라이버 갱신으로 설정이 처음 생김) 기본값을 보내지 않음")
+sent_cmds = {}
+bw.preferences = { freezeEnable = true, freezeOn = 9, freezeSet = 20 }
+core.info_changed(nil, bw)
+local any = false; for _, c in ipairs(sent_cmds) do if c:find("freeze", 1, true) then any = true end end
+check(not any, "옛 설정을 모르면(args 없음) 안 보냄")
+bw.preferences = { coldTemp = 10, coldOutdoor = 0 }
+core.info_changed(nil, bw)
 
 print("[온습도계 기압] 0x03 뒤에 붙은 기압(u16 1/10 hPa, 0 없음), 옛 4바이트도 그대로, 고도가 붙은 8바이트 판은 고도만 무시")
 reset()

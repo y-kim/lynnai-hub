@@ -23,7 +23,7 @@ local CMD_ALIVE = 0x0a
 local CMD_MODELS = 0x0d   -- 모델코드: ([종류][MAC끝3][모델코드 1바이트]) * n — 온수·난방수 온도 표를 고른다(허브 v0.8~)
 local CMD_LABELS = 0x0e   -- 허브 라벨: ([종류][MAC끝3][len][UTF-8 라벨]) * n — 그 기기를 품은 허브 라벨("1층"/"2층"). 방 이름 앞에 붙인다(허브 v0.9~)
 local CMD_WATER = 0x10    -- 난방수 온도계: [공급 s16][환수 s16]([실외 s16] 허브 v1.4~) 1/100 °C, 0x7FFF = 그 센서 없음(허브 플러그인 'water', DS18B20)
-local CMD_FREEZE = 0x11   -- 동파 방지: [비트 1 켜짐 2 영하 4 바깥 앎][바깥 지금 s16][바깥 1시간 뒤 s16](1/100 °C, 0x7FFF 모름)[개입 °C][보호 °C][n]([9][MAC끝3][a0])*n (허브 v1.4~)
+local CMD_FREEZE = 0x11   -- 동파 방지: [비트 1 켜짐 2 바깥 조건 맞음(보호 가능) 4 바깥 지금 앎 8 지금 값은 허브의 실외 센서][바깥 지금 s16][바깥 1시간 뒤 s16](1/100 °C, 0x7FFF 모름 — 따로따로)[개입 °C][보호 °C][n]([9][MAC끝3][a0])*n[바깥 조건 °C s8, 30 = 늘 — 없으면 0] (허브 v1.4~)
 local CMD_BILL = 0x0f     -- 이번 청구 기간 가스: [기준 1 계량기|2 보일러][사용량 L u32][예상 청구액 원 u32], 모르면 [0] — 보일러 카드의 '가스 요금'(허브 v1.0~)
 local KIND_F06, KIND_F09 = 6, 9
 
@@ -745,13 +745,18 @@ end
 --     보일러의 난방 스위치(보일러 난방 비트)와는 다르다 — 방 기준(사용자 정의 2026-12-03).
 --   · 저온 경고: 방 온도가 기준(보일러 설정 coldTemp, 기본 10°C) 이하인데 외출도 시간 난방도 아닌 방.
 --     기준 + 1°C 를 넘어야 풀린다(경계에서 알림이 오락가락하지 않게). 연결이 끊긴 조절기의 방은 셈하지 않는다.
---     바깥 조건(보일러 설정 coldOutdoor, 기본 30 = 늘): 바깥 온도(허브가 받는 Open-Meteo, CMD 0x11 — 지금과 1시간 뒤 중
---     낮은 쪽)가 이 값 이하일 때만
---     경고한다(1°C 더 올라야 꺼짐). 바깥 온도를 모르면(허브에 위치가 없거나 못 받음) 조건 없이 경고한다.
+--     바깥 조건(보일러 설정 coldOutdoor, 기본 30 = 늘): 바깥 온도(CMD 0x11 — 허브가 받는 Open-Meteo 나 허브의 실외 센서,
+--     지금과 1시간 뒤 가운데 아는 것 중 낮은 쪽. 실외 센서만 있으면 지금 값뿐)가 이 값 이하일 때만
+--     경고한다(1°C 더 올라야 꺼짐). 바깥 온도를 하나도 모르면(허브에 위치·실외 센서가 없거나 못 받음) 조건 없이 경고한다.
 -- (메인 청크의 지역 변수가 Lua 한도 200 에 가까워 방 상태·동파 방지 것은 한 테이블에 둔다)
 local RW = { watch = capabilities["connectbook02461.roomWatch"], guard = capabilities["connectbook02461.freezeGuard"],
              cold_def = 10, hyst = 1, cold_on = {}, out_def = 30, gate = {} }   -- cold_on: zkey -> 저온 경고 중, gate: 기기 -> 바깥 조건 맞음
-function RW.c1(v) return (string.format("%.1f", v):gsub("^%-", "−")) end   -- 소수 한 자리, 음수는 긴 빼기표
+-- 저온 경고의 바깥 조건에 쓰는 값: 지금·1시간 뒤 가운데 아는 것 중 낮은 쪽(하나도 모르면 nil)
+function RW.outdoor_low(f)
+  if not f then return nil end
+  if f.now and f.next then return math.min(f.now, f.next) end
+  return f.now or f.next
+end
 -- 동파 방지(허브가 판단·명령, CMD 0x11) → 방 상태 구역의 '동파 방지' 한 줄 + 루틴용 상태
 function RW.freeze_view(parent)
   local f = hub_state(parent).freeze
@@ -762,10 +767,27 @@ function RW.freeze_view(parent)
     for zid, z in pairs(ZONES) do if z.a0 == r.a0 then id = zid end end
     names[#names + 1] = id and zone_label(parent, r.mac, id) or ("방 " .. r.a0)
   end
-  local out = f.known and string.format("바깥 %s°C · 1시간 뒤 %s°C", RW.c1(f.now), RW.c1(f.next)) or "바깥 온도 모름 — 영하로 침"
-  if #names > 0 then return "active", "보호 중: " .. table.concat(names, " · ") .. " · " .. out end
-  if f.freezing then return "ready", string.format("영하 — %d°C 이하면 %d°C 로 보호 · ", f.on_c, f.set_c) .. out end
-  return "idle", "영상 — 쉼 · " .. out
+  -- 상태만 보인다(사용자 요청 2026-12-04 — 온도·조건·바깥 온도는 빼고). 허브의 실제 설정값은 허브 관리 화면에서 본다
+  if #names > 0 then return "active", "보호 중: " .. table.concat(names, " · ") end
+  if f.freezing then return "ready", "보호 가능" end     -- 바깥 조건 맞음(비트 2), 개입 온도 이하인 방은 없음
+  return "idle", "대기"                                 -- 바깥 조건 아님
+end
+-- 보일러 설정 화면의 동파 방지(freezeEnable·freezeOn·freezeSet·freezeOutdoor) → 허브 요청 "hub freeze_en=0|1" 등(펌웨어 v1.4~).
+-- 바뀐 설정만 하나씩 보낸다: 다 보내면 허브 관리 화면에서 바꾼 값을 옛 설정값(기본값)으로 덮어쓴다.
+-- 옛 값을 모르면(새 설정이 처음 생김 — 드라이버 갱신 직후) 보내지 않는다. 허브는 검사·저장한 뒤(거절해도) 0x11 을
+-- 다시 보내 표시가 맞춰진다. 옛 펌웨어는 모르는 요청을 무시한다.
+RW.prefs = { { "freezeEnable", "freeze_en" }, { "freezeOn", "freeze_on" }, { "freezeSet", "freeze_set" }, { "freezeOutdoor", "freeze_out" } }
+function RW.send_prefs(parent, device, args)
+  local old = args and args.old_st_store and args.old_st_store.preferences
+  local new = device.preferences
+  if not old or not new then return end
+  for _, p in ipairs(RW.prefs) do
+    local o, n = old[p[1]], new[p[1]]
+    if o ~= nil and n ~= nil and o ~= n then
+      if type(n) == "boolean" then send_text(parent, "hub " .. p[2] .. "=" .. (n and 1 or 0))
+      elseif tonumber(n) then send_text(parent, string.format("hub %s=%d", p[2], math.floor(tonumber(n) + 0.5))) end
+    end
+  end
 end
 function room_watch(parent, child, kind, mac)
   if not child:supports_capability_by_id("connectbook02461.roomWatch", "rooms") then return end
@@ -774,7 +796,7 @@ function room_watch(parent, child, kind, mac)
   local limit = tonumber(child.preferences and child.preferences.coldTemp) or RW.cold_def
   local olim = tonumber(child.preferences and child.preferences.coldOutdoor) or RW.out_def
   local f = s.freeze
-  local out = f and f.known and math.min(f.now, f.next) or nil
+  local out = RW.outdoor_low(f)
   local gk = kind .. ":" .. mac
   local gate = out == nil or olim >= RW.out_def or out <= olim or (RW.gate[gk] and out < olim + RW.hyst) or false
   RW.gate[gk] = gate
@@ -799,8 +821,7 @@ function room_watch(parent, child, kind, mac)
   emit(child, "rooms", RW.watch.heating(#heat > 0 and "on" or "off"))
   emit(child, "rooms", RW.watch.heatingRooms(#heat > 0 and table.concat(heat, " · ") or "없음"))
   emit(child, "rooms", RW.watch.cold(#cold > 0 and "alert" or "normal"))
-  emit(child, "rooms", RW.watch.coldRooms(#cold > 0 and table.concat(cold, " · ")
-    or (gate and "없음" or string.format("없음 (바깥 %s°C — %s°C 초과라 쉼)", RW.c1(out), olim == math.floor(olim) and string.format("%d", math.floor(olim)) or RW.c1(olim)))))
+  emit(child, "rooms", RW.watch.coldRooms(#cold > 0 and table.concat(cold, " · ") or "없음"))   -- 경고가 없으면 '없음'만(바깥 조건 등은 안 붙임)
   if child:supports_capability_by_id("connectbook02461.freezeGuard", "rooms") then
     local g, detail = RW.freeze_view(parent)
     emit(child, "rooms", RW.guard.guard(g))
@@ -1185,13 +1206,19 @@ end
 local function on_freeze(parent, b)
   if #b < 8 then return end
   local flags, now, min, on_c, set_c, n = string.unpack("<Bi2i2BBB", b)
-  local f = { enabled = flags & 1 ~= 0, freezing = flags & 2 ~= 0, known = flags & 4 ~= 0 and now ~= 0x7FFF,
-              now = now / 100, next = min / 100, on_c = on_c, set_c = set_c, rooms = {} }
+  -- 지금·1시간 뒤는 따로 알거나 모른다(0x7FFF): 허브의 실외 센서만 있고 날씨가 없으면 지금 = 센서 값, 1시간 뒤 = 모름.
+  -- 비트 8 = 지금 값이 날씨가 아니라 허브의 실외 센서(난방수 온도계 플러그인의 '실외' 프로브)에서 왔다.
+  -- 비트 2(freezing) = 바깥 조건 맞음(보호 가능) — 바깥이 허브의 바깥 조건(out_c) 이하, 30 이면 늘
+  local f = { enabled = flags & 1 ~= 0, freezing = flags & 2 ~= 0, sensor = flags & 8 ~= 0,
+              now = (flags & 4 ~= 0 and now ~= WATER_NONE) and now / 100 or nil,
+              next = min ~= WATER_NONE and min / 100 or nil, on_c = on_c, set_c = set_c, rooms = {} }
   for i = 0, n - 1 do
     local p = 9 + i * 5
     if #b < p + 4 then break end
     f.rooms[#f.rooms + 1] = { mac = string.format("%02x%02x%02x", b:byte(p + 1, p + 3)), a0 = b:byte(p + 4) }
   end
+  local tail = 9 + n * 5                       -- 방 목록 뒤 한 바이트: 바깥 조건 °C(s8, 30 = 바깥과 상관없이). 옛 허브는 없음 → 0
+  f.out_c = #b >= tail and string.unpack("<i1", b, tail) or 0
   hub_state(parent).freeze = f
   for bmac in pairs(hub_state(parent).boilers) do refresh_boiler(parent, bmac) end   -- 방 상태 구역(보이기·글)
   for tmac in pairs(hub_state(parent).thermos) do refresh_vboiler(parent, tmac) end
@@ -1878,7 +1905,7 @@ local HANDLERS = { [CMD_ALIVE] = on_alive, [CMD_STATE] = on_state, [CMD_LINKS] =
   [CMD_TARIFF] = on_tariff, [CMD_MODE] = on_mode, [CMD_BOILCFG] = on_boilcfg, [CMD_MODELS] = on_models,
   [CMD_LABELS] = on_labels, [CMD_BILL] = on_bill, [CMD_FREEZE] = on_freeze }
 
-function M.info_changed(_, device)
+function M.info_changed(_, device, _, args)
   if not is_child(device) then return end
   for k in pairs(sent) do
     if k:sub(1, #device.id) == device.id then sent[k] = nil end
@@ -1886,6 +1913,7 @@ function M.info_changed(_, device)
   last_text[device.id] = nil
   local parent = device:get_parent_device()
   if parent then
+    RW.send_prefs(parent, device, args)
     refresh_all(parent)
     show_room(parent)
     show_gas(parent)
@@ -1914,6 +1942,7 @@ function M.hub_lost(parent)
 end
 
 function M.request_refresh(parent) send_text(parent, "refresh") end
+function M._freeze_of(parent) return hub_state(parent).freeze end   -- 시험용(0x11 해독값 — 바깥 조건은 화면에 안 나온다)
 
 M.device_init = device_init
 

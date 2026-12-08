@@ -73,6 +73,15 @@
       },
       "cold_outdoor": {
         "name": "저온 경고 바깥 조건"
+      },
+      "freeze_act": {
+        "name": "동파 방지 개입 온도"
+      },
+      "freeze_protect": {
+        "name": "동파 방지 보호 온도"
+      },
+      "freeze_outdoor": {
+        "name": "동파 방지 바깥 조건"
       }
     },
     "select": {
@@ -246,12 +255,26 @@
       },
       "time_mode": {
         "name": "시간"
+      },
+      "freeze_enabled": {
+        "name": "동파 방지"
       }
     },
     "water_heater": {
       "hot_water": {
         "name": "온수"
       }
+    }
+  },
+  "exceptions": {
+    "freeze_act": {
+      "message": "동파 방지 개입 온도는 {min}~{max}°C 여야 합니다(보호 온도보다 2°C 이상 낮게)."
+    },
+    "freeze_protect": {
+      "message": "동파 방지 보호 온도는 {min}~{max}°C 여야 합니다(개입 온도보다 2°C 이상 높게)."
+    },
+    "freeze_outdoor": {
+      "message": "동파 방지 바깥 조건은 {min}~{max}°C 여야 합니다(30 = 바깥과 상관없이)."
     }
   }
 }

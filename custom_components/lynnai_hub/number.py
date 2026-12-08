@@ -1,4 +1,5 @@
-"""Boiler heating setpoint, the room low-temperature warning limit and the per-room reservation length."""
+"""Boiler heating setpoint, the room low-temperature warning limit, the per-room reservation length and the hub's
+freeze protection temperatures and outdoor condition."""
 
 from __future__ import annotations
 
@@ -9,7 +10,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import LynnaiConfigEntry, protocol as p
 from .hub import COLD_DEFAULT, COLD_OUTDOOR_ANY
-from .entity import BoilerEntity, ZoneEntity, setup_dynamic
+from .entity import BoilerEntity, FreezeEntity, ZoneEntity, setup_dynamic
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: LynnaiConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
@@ -20,6 +21,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: LynnaiConfigEntry, async
         out += [ColdLimit(hass, hub, entry.entry_id, mac) for mac in hub.boilers if hub.zones_of_boiler(mac)]
         out += [ColdOutdoor(hass, hub, entry.entry_id, mac) for mac in hub.boilers if hub.zones_of_boiler(mac)]
         out += [ReservationHours(hass, hub, entry.entry_id, mac, z) for mac, zones in hub.zones.items() for z in zones]
+        if hub.freeze is not None:
+            out += [FreezeTemperature(hub, entry.entry_id, key) for key in ("freeze_act", "freeze_protect", "freeze_outdoor")]
         return out
 
     entry.async_on_unload(setup_dynamic(hass, entry.entry_id, async_add_entities, make))
@@ -149,3 +152,32 @@ class ReservationHours(ZoneEntity, NumberEntity):
 
     async def async_set_native_value(self, value: float) -> None:
         await self.hub.set_zone_reserve_hours(self.mac, self.zone_id, int(value))
+
+
+class FreezeTemperature(FreezeEntity, NumberEntity):
+    """Freeze protection settings kept by the hub: `freeze_act` protects a room at or below it (1-15 °C),
+    `freeze_protect` heats it to that (5-25 °C, at least act + 2), `freeze_outdoor` = the outdoor condition (protect
+    only while outdoor is at or below it, -30..30 °C, 30 = regardless of outdoor). Shown as the hub reports them."""
+
+    _attr_device_class = NumberDeviceClass.TEMPERATURE
+    _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+    _attr_native_step = 1
+    _attr_mode = NumberMode.BOX
+    _RANGES = {"freeze_act": p.FREEZE_ACT_RANGE, "freeze_protect": p.FREEZE_PROTECT_RANGE,
+               "freeze_outdoor": p.FREEZE_OUTDOOR_RANGE}
+
+    def __init__(self, hub, entry_id: str, key: str) -> None:
+        super().__init__(hub, entry_id, key)
+        self._key = key
+        self._attr_native_min_value, self._attr_native_max_value = self._RANGES[key]
+
+    @property
+    def native_value(self) -> float | None:
+        f = self.hub.freeze
+        if f is None:
+            return None
+        return {"freeze_act": f.act_c, "freeze_protect": f.protect_c, "freeze_outdoor": f.outdoor_c}[self._key]
+
+    async def async_set_native_value(self, value: float) -> None:
+        await {"freeze_act": self.hub.set_freeze_act, "freeze_protect": self.hub.set_freeze_protect,
+               "freeze_outdoor": self.hub.set_freeze_outdoor}[self._key](value)

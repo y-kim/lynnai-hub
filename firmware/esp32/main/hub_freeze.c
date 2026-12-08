@@ -1,11 +1,14 @@
 /*
  * hub_freeze.c -- 동파 방지(설명은 hub_freeze.h). 판단·명령 조합은 hub_freeze_calc.h(PC 시험).
  *
- * 저장(NVS "freeze"): en(켜기) · on(개입 °C) · set(보호 °C) · lat/lon(×1e4) · ex(제외 방 [mac3][a0]×n)
+ * 저장(NVS "freeze"): en(켜기) · on(개입 °C) · set(보호 °C) · ex(제외 방 [mac3][a0]×n)
+ *                     (위치는 허브 위치 hub_location — 예전 freeze/lat·lon 은 그쪽이 처음 한 번 옮겨 감)
  *                     · rec(보호 중인 방과 원래 상태 [mac3][a0][stat][설정][예약 시간][다시 보낸 수]×n)
  *                     · wk(보호 때문에 깨운 보일러 [mac3][비트 1 전원 2 난방]) — 재부팅해도 되돌릴 수 있게.
- * 날씨: Open-Meteo(api.open-meteo.com, 키 없음, ISRG Root X1/X2 핀) — 위치가 있으면(꺼져 있어도) 15분마다(실패 5분 뒤).
+ * 날씨: Open-Meteo(api.open-meteo.com, 키 없음, ISRG Root X1/X2 핀) — 허브 위치가 있으면(꺼져 있어도) 15분마다(실패 5분 뒤).
  *       지금 기온과 1시간 뒤 기온(15분 단위 예보)을 받는다.
+ * 바깥 '지금' 온도는 난방수·실외 온도계 플러그인의 실외 센서(hub_water_outdoor, 10분 안에 읽은 값)가 있으면 그 값이 먼저,
+ *       없으면 날씨. '1시간 뒤'는 날씨에만 있다(없으면 지금 값만으로 판단).
  *       좌표는 소수 첫째 자리(약 10 km)로만 보낸다. 가스 요금 조회와 같은 HTTPS 길(hub_https_get, 한 번에 하나).
  */
 #include <math.h>
@@ -28,6 +31,8 @@
 #include "hub_tariff.h"
 #include "hub_upstream.h"
 #include "hub_uplink.h"
+#include "hub_water.h"
+#include "hub_location.h"
 
 static const char *TAG = "HUB_FREEZE";
 static const char *NS = "freeze";
@@ -39,6 +44,7 @@ extern const char weather_ca_pem_end[]   asm("_binary_weather_ca_pem_end");
 #define WX_EVERY_S   900           /* 날씨 다시 받기 */
 #define WX_RETRY_S   300           /* 실패 뒤 */
 #define WX_STALE_S   3600          /* 이보다 묵으면 모르는 것으로(→ 영하로 친다) — '1시간 뒤'가 의미 없어지니 */
+#define PROBE_STALE_S 600          /* 실외 센서 값이 이보다 묵으면 안 쓴다 */
 #define SETTLE_S     180           /* 명령 뒤 이만큼 지나서 상태를 판단(명령 확인·재전송이 끝날 시간) */
 #define RESTORE_GAP_S 90           /* 마지막 되돌림 뒤 보일러를 원래대로 돌리기까지 */
 #define MAX_TRIES    3             /* 명령이 안 먹으면 다시 보내는 횟수 */
@@ -46,7 +52,6 @@ extern const char weather_ca_pem_end[]   asm("_binary_weather_ca_pem_end");
 #define MAX_REC      14
 #define MAX_EX       16
 #define MAX_DEVS     12
-#define LL_NONE      INT32_MIN
 #define WX_BUF       2048
 
 typedef struct {
@@ -59,7 +64,9 @@ typedef struct {
 
 static SemaphoreHandle_t s_mx;
 static uint8_t s_en, s_on_c = 5, s_set_c = 10;
-static int32_t s_lat = LL_NONE, s_lon = LL_NONE;
+static int8_t s_out_c = 0;                /* 바깥 조건: 바깥이 이 온도 이하일 때만(기본 0°C). FZ_OUT_ANY 이상이면 바깥과 상관없이 */
+#define FZ_OUT_MIN  (-30)
+#define FZ_OUT_ANY  30
 static ex_t s_ex[MAX_EX];
 static int s_nex;
 static rec_t s_rec[MAX_REC];
@@ -108,12 +115,38 @@ static void lk(void) { xSemaphoreTake(s_mx, portMAX_DELAY); }
 static void ulk(void) { xSemaphoreGive(s_mx); }
 static int64_t up_s(void) { return esp_timer_get_time() / 1000000; }
 
+static bool wx_fresh(int64_t now) { return s_wx_ok && s_wx_up >= 0 && now - s_wx_up <= WX_STALE_S; }
+
+/* 바깥 '지금' 온도: 실외 센서가 먼저, 없으면 날씨. 모르면 false. *probe = 센서 값인가.
+ * 센서 값은 0.1°C 로 자른다(0x11 이 1/100 °C 떨림마다 다시 나가지 않게) */
+static bool outdoor_now(int64_t now, float *t, bool *probe)
+{
+    float v;
+    int age;
+    if (hub_water_outdoor(&v, &age) && age <= PROBE_STALE_S) {
+        *t = roundf(v * 10.0f) / 10.0f;
+        *probe = true;
+        return true;
+    }
+    *probe = false;
+    if (wx_fresh(now)) {
+        *t = s_wx_now;
+        return true;
+    }
+    return false;
+}
+
 static bool freezing_at(int64_t now)
 {
-    if (!s_wx_ok || s_wx_up < 0 || now - s_wx_up > WX_STALE_S) {
+    if (s_out_c >= FZ_OUT_ANY) {
+        return true;                       /* 바깥 조건 없음(늘) */
+    }
+    float t;
+    bool probe;
+    if (!outdoor_now(now, &t, &probe)) {
         return true;                       /* 모르면 영하로(동파를 놓치지 않게) */
     }
-    return fz_outdoor_low(s_wx_now, s_wx_1h) <= 0.0f;
+    return (wx_fresh(now) ? fz_outdoor_low(t, s_wx_1h) : t) <= (float)s_out_c;
 }
 
 /* ---------------------------------------------------------------- 저장 */
@@ -147,9 +180,8 @@ static esp_err_t save_cfg(void)
     }
     e = hs_set_u8(h, "en", s_en);
     if (e == ESP_OK) e = hs_set_u8(h, "on", s_on_c);
+    if (e == ESP_OK) e = hs_set_u8(h, "out", (uint8_t)s_out_c);
     if (e == ESP_OK) e = hs_set_u8(h, "set", s_set_c);
-    if (e == ESP_OK) e = hs_set_i32(h, "lat", s_lat);
-    if (e == ESP_OK) e = hs_set_i32(h, "lon", s_lon);
     if (e == ESP_OK) e = s_nex ? hs_set_blob(h, "ex", s_ex, s_nex * sizeof(ex_t)) : (hs_erase(h, "ex"), ESP_OK);
     if (e == ESP_OK) e = nvs_commit(h);
     nvs_close(h);
@@ -165,10 +197,8 @@ static void load(void)
     uint8_t v;
     if (hs_get_u8(h, NS, "en", &v) == ESP_OK) s_en = v ? 1 : 0;
     if (hs_get_u8(h, NS, "on", &v) == ESP_OK && v >= 1 && v <= 15) s_on_c = v;
+    if (hs_get_u8(h, NS, "out", &v) == ESP_OK && (int8_t)v >= FZ_OUT_MIN && (int8_t)v <= FZ_OUT_ANY) s_out_c = (int8_t)v;
     if (hs_get_u8(h, NS, "set", &v) == ESP_OK && v >= 5 && v <= 25) s_set_c = v;
-    int32_t i;
-    if (hs_get_i32(h, NS, "lat", &i) == ESP_OK) s_lat = i;
-    if (hs_get_i32(h, NS, "lon", &i) == ESP_OK) s_lon = i;
     size_t n = sizeof(s_ex);
     if (hs_get_blob(h, NS, "ex", s_ex, &n) == ESP_OK) s_nex = (int)(n / sizeof(ex_t));
     n = sizeof(s_rec);
@@ -186,8 +216,9 @@ static void load(void)
 
 static void fetch_weather(int64_t now)
 {
-    if (s_lat == LL_NONE || s_lon == LL_NONE) {
-        strlcpy(s_wx_err, "위치를 넣으세요", sizeof(s_wx_err));
+    int32_t lat, lon;
+    if (!hub_location_get(&lat, &lon)) {
+        strlcpy(s_wx_err, "허브 위치를 넣으세요", sizeof(s_wx_err));
         s_wx_next = now + WX_RETRY_S;
         return;
     }
@@ -195,7 +226,7 @@ static void fetch_weather(int64_t now)
     snprintf(url, sizeof(url),
              "https://api.open-meteo.com/v1/forecast?latitude=%.1f&longitude=%.1f&current=temperature_2m"
              "&minutely_15=temperature_2m&forecast_minutely_15=5&timezone=UTC",
-             s_lat / 1e4, s_lon / 1e4);
+             lat / 1e4, lon / 1e4);
     char *buf = malloc(WX_BUF);
     if (!buf) {
         strlcpy(s_wx_err, "허브 메모리 부족", sizeof(s_wx_err));
@@ -403,7 +434,10 @@ static void control(int64_t now)
             r->resv = d->blob[sa + 1];
             r->tries = 0;
             s_rec_t[s_nrec++] = now;
-            ESP_LOGW(TAG, "보호 시작 %s 방%d: %d°C ≤ %d°C (바깥 %.1f°C)", mac, a0, cur, s_on_c, s_wx_ok ? fz_outdoor_low(s_wx_now, s_wx_1h) : NAN);
+            float ot = NAN;
+            bool op = false;
+            outdoor_now(now, &ot, &op);
+            ESP_LOGW(TAG, "보호 시작 %s 방%d: %d°C ≤ %d°C (바깥 %.1f°C, %s)", mac, a0, cur, s_on_c, ot, op ? "실외 센서" : "날씨");
             ev(d->mac3, 1, a0, cur);
             changed = true;
         }
@@ -454,12 +488,16 @@ static void control(int64_t now)
 static int build_frame(uint8_t *p, int cap, int64_t now)
 {
     int16_t wn = 0x7FFF, wm = 0x7FFF;
-    if (s_wx_ok && s_wx_up >= 0 && now - s_wx_up <= WX_STALE_S) {
-        wn = (int16_t)lroundf(s_wx_now * 100);
-        wm = (int16_t)lroundf(s_wx_1h * 100);
+    float on;
+    bool probe = false;
+    if (outdoor_now(now, &on, &probe)) {
+        wn = (int16_t)lroundf(on * 100);
+    }
+    if (wx_fresh(now)) {
+        wm = (int16_t)lroundf(s_wx_1h * 100);  /* 1시간 뒤는 날씨에만(실외 센서만 있으면 0x7FFF) */
     }
     int k = 0;
-    p[k++] = (s_en ? 1 : 0) | (freezing_at(now) ? 2 : 0) | (wn != 0x7FFF ? 4 : 0);
+    p[k++] = (s_en ? 1 : 0) | (freezing_at(now) ? 2 : 0) | (wn != 0x7FFF ? 4 : 0) | (probe ? 8 : 0);
     p[k++] = wn & 0xff; p[k++] = (uint8_t)(wn >> 8);
     p[k++] = wm & 0xff; p[k++] = (uint8_t)(wm >> 8);
     p[k++] = s_on_c;
@@ -474,12 +512,15 @@ static int build_frame(uint8_t *p, int cap, int64_t now)
         cnt++;
     }
     p[7] = (uint8_t)cnt;
+    if (k < cap) {
+        p[k++] = (uint8_t)s_out_c;       /* 방 목록 뒤: 바깥 조건 °C(s8, 30 = 늘) — v1.4~, 옛 쪽은 안 읽는다 */
+    }
     return k;
 }
 
 static void send_frame(bool force)
 {
-    uint8_t p[8 + MAX_REC * 5];
+    uint8_t p[8 + MAX_REC * 5 + 1];
     lk();
     int k = build_frame(p, sizeof(p), up_s());
     ulk();
@@ -501,7 +542,8 @@ static void task(void *arg)
     int64_t last_send = 0;
     for (;;) {
         int64_t now = up_s();
-        if ((s_lat != LL_NONE && now >= s_wx_next) || s_wx_want) {   /* 위치만 있으면 꺼져 있어도 받는다(드라이버·HA 저온 경고의 바깥 조건) */
+        int32_t la, lo;
+        if ((hub_location_get(&la, &lo) && now >= s_wx_next) || s_wx_want) {   /* 위치만 있으면 꺼져 있어도 받는다(드라이버·HA 저온 경고의 바깥 조건) */
             s_wx_want = false;
             fetch_weather(now);
         }
@@ -544,12 +586,25 @@ void hub_freeze_test_wx(const char *arg)
 {
     double la, lo;
     if (arg && sscanf(arg, "%lf,%lf", &la, &lo) == 2 && la >= -90 && la <= 90 && lo >= -180 && lo <= 180) {
-        lk();
-        s_lat = (int32_t)lround(la * 1e4);
-        s_lon = (int32_t)lround(lo * 1e4);
-        ulk();
+        hub_location_set_ram((int32_t)lround(la * 1e4), (int32_t)lround(lo * 1e4));   /* 저장하지 않음 */
     }
     s_wx_want = true;
+}
+
+/* 허브 위치가 바뀜(hub_location): 옛 날씨는 버리고 새 위치로 곧 다시 받는다 */
+void hub_freeze_location_changed(void)
+{
+    if (!s_mx) {
+        return;
+    }
+    lk();
+    s_wx_ok = false;
+    s_wx_up = -1;
+    s_wx_err[0] = 0;
+    ulk();
+    int32_t la, lo;
+    s_wx_want = hub_location_get(&la, &lo);
+    s_dirty = true;
 }
 
 void hub_freeze_init(void)
@@ -558,6 +613,7 @@ void hub_freeze_init(void)
         return;
     }
     s_mx = xSemaphoreCreateMutex();
+    hub_location_load();                  /* 허브 위치(예전 freeze/lat·lon 을 처음 한 번 옮겨 옴) — 날씨는 여기서 받으니 먼저 */
     load();
     xTaskCreate(task, "hub_freeze", 6144, NULL, 3, NULL);
 }
@@ -585,12 +641,6 @@ static void cat_f(char *o, size_t cap, const char *fmt, ...)
     va_end(ap);
 }
 
-static void ll_text(char *out, size_t cap, int32_t v)
-{
-    if (v == LL_NONE) out[0] = 0;
-    else snprintf(out, cap, "%.4f", v / 1e4);
-}
-
 void hub_freeze_render(char *o, size_t cap)
 {
     hub_dev_t *dv = malloc(sizeof(hub_dev_t) * MAX_DEVS);   /* 관리 화면은 httpd 태스크 — 살피기 태스크의 s_devs 와 따로 */
@@ -602,13 +652,23 @@ void hub_freeze_render(char *o, size_t cap)
     lk();
     int64_t now = up_s();
     strlcat(o, "<h2>동파 방지</h2><div class=card>", cap);
-    strlcat(o, "<p class=muted>바깥이 영하일 때(지금이나 1시간 뒤 기온 ≤ 0°C — 날씨를 못 받으면 영하로 침) "
+    strlcat(o, "<p class=muted>바깥 조건이 맞을 때(지금이나 1시간 뒤 기온 ≤ <b>바깥 조건</b>, 기본 0°C · 30 이면 바깥과 상관없이 — "
+               "난방수·실외 온도계 플러그인에 실외 센서가 있으면 '지금'은 그 값, 없으면 날씨. 바깥 온도를 모르면 맞는 것으로 침) "
                "방 온도가 <b>개입 온도</b> 이하로 떨어지면 그 방(꺼짐·외출·예약·시간 난방)을 <b>보호 온도</b>로 난방합니다. "
                "보호 온도에 닿으면 원래 상태로 되돌리고, 그 사이 누가 방을 바꾸면 손을 뗍니다. 그냥 난방 중인 방은 "
-               "건드리지 않습니다. 멀티 허브라면 중심 허브 한 곳에서만 켜세요. 위치만 넣어 두면 꺼 둬도 바깥 온도를 받아 "
+               "건드리지 않습니다. 멀티 허브라면 중심 허브 한 곳에서만 켜세요. 허브 위치만 넣어 두면 꺼 둬도 바깥 온도를 받아 "
                "스마트싱스·HA 의 저온 경고 바깥 조건에 씁니다.</p>", cap);
     /* 상태 */
-    if (s_wx_ok && s_wx_up >= 0) {
+    float pv;
+    bool probe;
+    bool have_probe = outdoor_now(now, &pv, &probe) && probe;
+    if (have_probe) {
+        cat_f(o, cap, "<p>바깥 <b>%.1f°C</b> <span class=muted>(실외 센서)</span>", pv);
+        if (s_wx_ok && s_wx_up >= 0) {
+            cat_f(o, cap, " · 날씨 %.1f°C, 1시간 뒤 <b>%.1f°C</b> <span class=muted>(%lld분 전, Open-Meteo)</span>",
+                  s_wx_now, s_wx_1h, (long long)((now - s_wx_up) / 60));
+        }
+    } else if (s_wx_ok && s_wx_up >= 0) {
         cat_f(o, cap, "<p>바깥 <b>%.1f°C</b> · 1시간 뒤 <b>%.1f°C</b> <span class=muted>(%lld분 전, Open-Meteo)</span>",
               s_wx_now, s_wx_1h, (long long)((now - s_wx_up) / 60));
     } else {
@@ -619,7 +679,11 @@ void hub_freeze_render(char *o, size_t cap)
         strlcat(o, s_wx_err, cap);
         strlcat(o, "</span>", cap);
     }
-    cat_f(o, cap, " → %s</p>", !s_en ? "꺼짐" : freezing_at(now) ? "<b>영하 — 보호 가능</b>" : "영상 — 쉼");
+    if (s_out_c >= FZ_OUT_ANY) {
+        cat_f(o, cap, " → %s</p>", !s_en ? "꺼짐" : "<b>바깥과 상관없이 보호 가능</b>");
+    } else {
+        cat_f(o, cap, " → %s</p>", !s_en ? "꺼짐" : freezing_at(now) ? "<b>바깥 조건 맞음 — 보호 가능</b>" : "바깥 조건 아님 — 쉼");
+    }
     if (s_nrec) {
         strlcat(o, "<p>보호 중: ", cap);
         for (int i = 0; i < s_nrec; i++) {
@@ -630,17 +694,18 @@ void hub_freeze_render(char *o, size_t cap)
         strlcat(o, "</p>", cap);
     }
     /* 설정 */
-    char la[16], lo[16];
-    ll_text(la, sizeof(la), s_lat);
-    ll_text(lo, sizeof(lo), s_lon);
+    int32_t la, lo;
     strlcat(o, "<form method=post action=/admin/freeze>", cap);
     cat_f(o, cap, "<label><input type=checkbox name=en value=1%s> 동파 방지 켜기</label>", s_en ? " checked" : "");
     cat_f(o, cap, "<label>개입 온도 (°C, 이 온도 이하면 보호)</label><input name=on type=number min=1 max=15 value=%u>", s_on_c);
+    cat_f(o, cap, "<label>바깥 조건 (°C, 바깥이 이 온도 이하일 때만 — 기본 0, 30 이면 바깥과 상관없이)</label>"
+                  "<input name=out type=text inputmode=numeric value=%d>", s_out_c);
     cat_f(o, cap, "<label>보호 온도 (°C, 이 온도로 난방)</label><input name=set type=number min=5 max=25 value=%u>", s_set_c);
-    cat_f(o, cap, "<label>위치 (위도, 경도 — 날씨용, 소수 첫째 자리까지만 보냄)</label>"
-                  "<input name=lat inputmode=decimal value=\"%s\" placeholder=\"예: 37.5\"> "
-                  "<input name=lon inputmode=decimal value=\"%s\" placeholder=\"예: 127.0\"> "
-                  "<button type=button class=lnk onclick=geoLoc()>이 기기(휴대폰·PC) 위치로 채우기</button>", la, lo);
+    if (hub_location_get(&la, &lo)) {
+        cat_f(o, cap, "<p class=muted>날씨 위치: %.4f, %.4f — 위 <b>허브 위치</b>에서 바꿉니다</p>", la / 1e4, lo / 1e4);
+    } else {
+        strlcat(o, "<p class=warn>허브 위치가 없습니다 — 위 <b>허브 위치</b>를 먼저 넣으세요(실외 센서가 없으면 날씨로 바깥 온도를 봅니다)</p>", cap);
+    }
     /* 제외할 방: 지금 아는 방 + 저장된 제외 */
     strlcat(o, "<label>제외할 방 (보호하지 않음)</label><div>", cap);
     bool any = false;
@@ -682,31 +747,6 @@ static const char *next_val(const char *p, const char *key, char *v, size_t cap)
     return NULL;
 }
 
-static bool parse_ll(const char *s, double lim, int32_t *out)
-{
-    char t[24];
-    size_t j = 0;
-    for (size_t i = 0; s[i] && j + 1 < sizeof(t); i++) {    /* %2D(-)·%2E(.)·+ 정도만 풀면 된다 */
-        if (s[i] == '%' && s[i + 1] && s[i + 2]) {
-            char h[3] = { s[i + 1], s[i + 2], 0 };
-            t[j++] = (char)strtol(h, NULL, 16);
-            i += 2;
-        } else if (s[i] != '+') {
-            t[j++] = s[i] == ',' ? '.' : s[i];
-        }
-    }
-    t[j] = 0;
-    if (!t[0]) {
-        *out = LL_NONE;
-        return true;
-    }
-    char *e;
-    double v = strtod(t, &e);
-    if (*e || isnan(v) || v < -lim || v > lim) return false;
-    *out = (int32_t)lround(v * 1e4);
-    return true;
-}
-
 bool hub_freeze_apply(const char *form, char *msg, size_t msglen)
 {
     char v[32];
@@ -716,15 +756,30 @@ bool hub_freeze_apply(const char *form, char *msg, size_t msglen)
         snprintf(msg, msglen, "개입 온도 1~15°C, 보호 온도 5~25°C(개입보다 2°C 이상 높게)");
         return false;
     }
-    int32_t lat = LL_NONE, lon = LL_NONE;
-    if ((next_val(form, "lat", v, sizeof(v)) && !parse_ll(v, 90, &lat)) ||
-        (next_val(form, "lon", v, sizeof(v)) && !parse_ll(v, 180, &lon)) || ((lat == LL_NONE) != (lon == LL_NONE))) {
-        snprintf(msg, msglen, "위치는 위도(−90~90)와 경도(−180~180)를 둘 다 숫자로");
-        return false;
+    int32_t lat, lon;
+    bool located = hub_location_get(&lat, &lon);
+    float pv;
+    int page;
+    int out = s_out_c;
+    if (next_val(form, "out", v, sizeof(v))) {
+        char *ee;
+        if (!strncmp(v, "%E2%88%92", 9)) {           /* 유니코드 빼기(−) → '-' */
+            v[0] = '-';
+            memmove(v + 1, v + 9, strlen(v + 9) + 1);
+        } else if (!strncmp(v, "%2D", 3)) {
+            v[0] = '-';
+            memmove(v + 1, v + 3, strlen(v + 3) + 1);
+        }
+        long x = strtol(v, &ee, 10);
+        if (*ee || ee == v || x < FZ_OUT_MIN || x > FZ_OUT_ANY) {
+            snprintf(msg, msglen, "바깥 조건은 −30~30°C 정수(30 = 바깥과 상관없이)");
+            return false;
+        }
+        out = (int)x;
     }
     bool en = next_val(form, "en", v, sizeof(v)) && v[0] == '1';
-    if (en && lat == LL_NONE) {
-        snprintf(msg, msglen, "켜려면 위치(위도·경도)를 넣으세요 — 바깥이 영하인지 볼 때 씁니다");
+    if (en && out < FZ_OUT_ANY && !located && !hub_water_outdoor(&pv, &page)) {
+        snprintf(msg, msglen, "켜려면 허브 위치를 넣거나 실외 센서를 다세요(바깥 조건을 볼 때 씀) — 또는 바깥 조건을 30(바깥과 상관없이)으로");
         return false;
     }
     ex_t ex[MAX_EX];
@@ -739,52 +794,113 @@ bool hub_freeze_apply(const char *form, char *msg, size_t msglen)
         }
     }
     lk();
-    bool loc_changed = lat != s_lat || lon != s_lon;
     s_en = en;
     s_on_c = (uint8_t)on;
     s_set_c = (uint8_t)set;
-    s_lat = lat;
-    s_lon = lon;
+    s_out_c = (int8_t)out;
     memcpy(s_ex, ex, sizeof(ex_t) * nex);
     s_nex = nex;
     esp_err_t e = save_cfg();
-    if (loc_changed) {
-        s_wx_ok = false;
-        s_wx_up = -1;
-    }
     ulk();
     if (e != ESP_OK) {
         snprintf(msg, msglen, "저장 실패(%s)", esp_err_to_name(e));
         return false;
     }
-    if (lat != LL_NONE && (loc_changed || !s_wx_ok)) {
+    if (located && !s_wx_ok) {
         s_wx_want = true;
     }
     s_dirty = true;
-    snprintf(msg, msglen, en ? "동파 방지 켬 — 바깥 온도를 받아 옵니다" : "동파 방지 꺼짐%s%s", s_nrec ? " — 보호 중인 방은 되돌립니다" : "",
-             lat != LL_NONE ? " (바깥 온도는 저온 경고용으로 계속 받음)" : "");
+    snprintf(msg, msglen, en ? "동파 방지 켬" : "동파 방지 꺼짐%s", s_nrec ? " — 보호 중인 방은 되돌립니다" : "");
     return true;
+}
+
+/* ---------------------------------------------------------------- 스마트홈 쪽 설정 요청 */
+
+void hub_freeze_request(const char *text, int len)
+{
+    char t[24], why[64] = "";
+    if (!s_mx || len <= 0 || len >= (int)sizeof(t)) {
+        return;
+    }
+    memcpy(t, text, len);
+    t[len] = 0;
+    char *eq = strchr(t, '=');
+    char *end = NULL;
+    long v = eq ? strtol(eq + 1, &end, 10) : -1;
+    if (!eq || !end || *end || end == eq + 1) {
+        ESP_LOGW(TAG, "알 수 없는 요청: %s", t);
+        hub_freeze_resend();
+        return;
+    }
+    *eq = 0;
+    int32_t la, lo;
+    float pv;
+    int page;
+    lk();
+    int on = s_on_c, set = s_set_c, en = s_en, out = s_out_c;
+    if (!strcmp(t, "freeze_out") && v >= FZ_OUT_MIN && v <= FZ_OUT_ANY) {
+        out = (int)v;
+    } else if (!strcmp(t, "freeze_en") && (v == 0 || v == 1)) {
+        en = (int)v;
+        if (en && out < FZ_OUT_ANY && !hub_location_get(&la, &lo) && !hub_water_outdoor(&pv, &page)) {
+            strlcpy(why, "허브 위치도 실외 센서도 없음", sizeof(why));
+        }
+    } else if (!strcmp(t, "freeze_on") && v >= 1 && v <= 15) {
+        on = (int)v;
+    } else if (!strcmp(t, "freeze_set") && v >= 5 && v <= 25) {
+        set = (int)v;
+    } else {
+        snprintf(why, sizeof(why), "범위 밖(%s=%ld)", t, v);
+    }
+    if (!why[0] && set < on + 2) {
+        snprintf(why, sizeof(why), "보호 %d°C < 개입 %d°C + 2", set, on);
+    }
+    esp_err_t e = ESP_OK;
+    bool changed = false;
+    if (!why[0] && (en != s_en || on != s_on_c || set != s_set_c || out != s_out_c)) {
+        s_en = (uint8_t)en;
+        s_on_c = (uint8_t)on;
+        s_set_c = (uint8_t)set;
+        s_out_c = (int8_t)out;
+        e = save_cfg();
+        changed = true;
+    }
+    ulk();
+    if (why[0]) {
+        ESP_LOGW(TAG, "설정 요청 %s=%ld 거절: %s", t, v, why);
+    } else if (changed) {
+        ESP_LOGI(TAG, "설정 요청 %s=%ld → 켜짐 %d, 개입 %d°C, 보호 %d°C, 바깥 ≤ %d°C%s", t, v, en, on, set, out,
+                 e == ESP_OK ? "" : " (저장 실패)");
+    }
+    hub_freeze_resend();                                /* 받아들이든 아니든 지금 값을 다시 — 화면이 맞춰진다 */
 }
 
 /* ---------------------------------------------------------------- API */
 
 void hub_freeze_json(char *o, size_t cap)
 {
+    int32_t lat, lon;
     o[0] = 0;
     lk();
     int64_t now = up_s();
-    bool fresh = s_wx_ok && s_wx_up >= 0 && now - s_wx_up <= WX_STALE_S;
+    bool fresh = wx_fresh(now);
     char a[16] = "null", b[16] = "null", age[16] = "null";
+    float on;
+    bool probe = false;
+    bool known = outdoor_now(now, &on, &probe);
+    if (known) {
+        snprintf(a, sizeof(a), "%.1f", on);
+    }
     if (fresh) {
-        snprintf(a, sizeof(a), "%.1f", s_wx_now);
         snprintf(b, sizeof(b), "%.1f", s_wx_1h);
     }
     if (s_wx_up >= 0) snprintf(age, sizeof(age), "%lld", (long long)(now - s_wx_up));
     cat_f(o, cap, "{\"test\":%s,", s_test ? "true" : "false");
-    cat_f(o, cap, "\"enabled\":%s,\"freezing\":%s,\"outdoor\":%s,\"outdoor_1h\":%s,\"weather_age_s\":%s,\"weather_err\":\"%s\","
-                  "\"on_c\":%u,\"set_c\":%u,\"located\":%s,\"excluded\":%d,\"protecting\":[",
-          s_en ? "true" : "false", freezing_at(now) ? "true" : "false", a, b, age, s_wx_err, s_on_c, s_set_c,
-          s_lat != LL_NONE ? "true" : "false", s_nex);
+    cat_f(o, cap, "\"enabled\":%s,\"freezing\":%s,\"outdoor\":%s,\"outdoor_src\":%s,\"outdoor_1h\":%s,"
+                  "\"weather_age_s\":%s,\"weather_err\":\"%s\",\"on_c\":%u,\"set_c\":%u,\"outdoor_c\":%d,\"located\":%s,\"excluded\":%d,\"protecting\":[",
+          s_en ? "true" : "false", freezing_at(now) ? "true" : "false", a, !known ? "null" : probe ? "\"sensor\"" : "\"weather\"",
+          b, age, s_wx_err, s_on_c, s_set_c, s_out_c,
+          hub_location_get(&lat, &lon) ? "true" : "false", s_nex);
     for (int i = 0; i < s_nrec; i++) {
         cat_f(o, cap, "%s{\"mac\":\"%02x%02x%02x\",\"a0\":%u,\"orig_stat\":%u,\"orig_target\":%u,\"tries\":%u,\"since_s\":%lld}",
               i ? "," : "", s_rec[i].mac3[0], s_rec[i].mac3[1], s_rec[i].mac3[2], s_rec[i].a0, s_rec[i].st, s_rec[i].target,
@@ -803,9 +919,14 @@ void hub_freeze_metrics(char *o, size_t cap)
                   "# TYPE lynnai_freeze_protecting gauge\nlynnai_freeze_protecting %d\n"
                   "# TYPE lynnai_freeze_freezing gauge\nlynnai_freeze_freezing %d\n",
           s_en, s_nrec, freezing_at(now) ? 1 : 0);
-    if (s_wx_ok && s_wx_up >= 0 && now - s_wx_up <= WX_STALE_S) {
-        cat_f(o, cap, "# TYPE lynnai_outdoor_celsius gauge\nlynnai_outdoor_celsius %.1f\n"
-                      "# TYPE lynnai_outdoor_1h_celsius gauge\nlynnai_outdoor_1h_celsius %.1f\n", s_wx_now, s_wx_1h);
+    float on;
+    bool probe;
+    if (outdoor_now(now, &on, &probe)) {                 /* 판단에 쓰는 바깥 온도(실외 센서가 먼저) */
+        cat_f(o, cap, "# TYPE lynnai_outdoor_celsius gauge\nlynnai_outdoor_celsius{source=\"%s\"} %.1f\n",
+              probe ? "sensor" : "weather", on);
+    }
+    if (wx_fresh(now)) {
+        cat_f(o, cap, "# TYPE lynnai_outdoor_1h_celsius gauge\nlynnai_outdoor_1h_celsius %.1f\n", s_wx_1h);
     }
     ulk();
 }

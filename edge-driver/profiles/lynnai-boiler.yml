@@ -85,10 +85,44 @@ preferences:
       default: 10
   - name: coldOutdoor
     title: 저온 경고 바깥 조건 (°C)
-    description: 바깥 온도가 이 값 이하일 때만 저온 경고를 켭니다(30 = 바깥 온도와 상관없이). 바깥 온도는 허브 관리 화면 '동파 방지'에 넣은 위치로 받으며, 모르면 조건 없이 경고합니다
+    description: 바깥 온도가 이 값 이하일 때만 저온 경고를 켭니다(30 = 바깥 온도와 상관없이). 바깥 온도는 허브 관리 화면 '허브 위치'(또는 실외 온도계)로 받으며, 모르면 조건 없이 경고합니다
     required: false
     preferenceType: number
     definition:
       minimum: -30
       maximum: 30
       default: 30
+  - name: freezeEnable
+    title: 동파 방지 켜기
+    description: 허브 관리 화면의 '동파 방지'와 같은 설정입니다. 바깥 온도가 바깥 조건 이하이고 방이 개입 온도 이하이면 허브가 그 방을 보호 온도로 난방합니다. 켜려면 허브에 위치(날씨)나 실외 온도계가 있어야 합니다(바깥 조건 30 이면 없어도 됨). 바꾼 것만 허브로 보내며, 허브의 지금 값은 허브 관리 화면에서 봅니다
+    required: false
+    preferenceType: boolean
+    definition:
+      default: false
+  - name: freezeOn
+    title: 동파 방지 개입 온도 (°C)
+    description: 방 온도가 이 값 이하이면 보호를 시작합니다(1-15). 보호 온도보다 2°C 이상 낮아야 하며, 아니면 허브가 거절합니다
+    required: false
+    preferenceType: integer
+    definition:
+      minimum: 1
+      maximum: 15
+      default: 5
+  - name: freezeSet
+    title: 동파 방지 보호 온도 (°C)
+    description: 보호 중인 방을 이 온도로 난방합니다(5-25). 개입 온도 + 2°C 이상이어야 하며, 아니면 허브가 거절합니다
+    required: false
+    preferenceType: integer
+    definition:
+      minimum: 5
+      maximum: 25
+      default: 10
+  - name: freezeOutdoor
+    title: 동파 방지 바깥 조건 (°C)
+    description: 바깥 온도가 이 값 이하일 때만 보호합니다(-30~30, 기본 0). 30 이면 바깥 온도와 상관없이 보호합니다
+    required: false
+    preferenceType: integer
+    definition:
+      minimum: -30
+      maximum: 30
+      default: 0

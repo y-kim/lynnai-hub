@@ -73,6 +73,15 @@
       },
       "cold_outdoor": {
         "name": "Low temperature warning: outdoor at or below"
+      },
+      "freeze_act": {
+        "name": "Freeze protection trigger temperature"
+      },
+      "freeze_protect": {
+        "name": "Freeze protection heating temperature"
+      },
+      "freeze_outdoor": {
+        "name": "Freeze protection outdoor condition"
       }
     },
     "select": {
@@ -246,12 +255,26 @@
       },
       "time_mode": {
         "name": "Timed heating"
+      },
+      "freeze_enabled": {
+        "name": "Freeze protection"
       }
     },
     "water_heater": {
       "hot_water": {
         "name": "Hot water"
       }
+    }
+  },
+  "exceptions": {
+    "freeze_act": {
+      "message": "Freeze protection trigger temperature must be {min}–{max} °C (at least 2 °C below the heating temperature)."
+    },
+    "freeze_protect": {
+      "message": "Freeze protection heating temperature must be {min}–{max} °C (at least 2 °C above the trigger temperature)."
+    },
+    "freeze_outdoor": {
+      "message": "Freeze protection outdoor condition must be {min}–{max} °C (30 = regardless of outdoor)."
     }
   }
 }

@@ -122,7 +122,8 @@ def main():
     core.freeze = Freeze(core, DATA, log=lambda *a: log(*a))                # 동파 방지(FREEZE=1 일 때만 판단·명령, 상태는 늘 알림)
     core.on_resend = lambda: (send_mode(), core.freeze.send(force=True))   # 스마트홈이 붙거나 새로고침할 때
     core.freeze.start()
-    core.hub_request = hub_proxy.request                                    # "hub fallback=0|1" 등
+    # "hub freeze_*=" 는 동파 방지 설정(저장·0x11 다시 알림), 나머지("hub fallback=0|1" 등)는 hub_proxy
+    core.hub_request = lambda text: core.freeze.request(text) or hub_proxy.request(text)
 
     # LAN 통로(SmartThings)
     if nas_ip:

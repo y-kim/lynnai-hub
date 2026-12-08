@@ -514,6 +514,85 @@ async def test_freeze_protection_from_the_hub(hass: HomeAssistant, entry, fake_h
     assert hass.states.get(f"sensor.{hub}_outdoor_temperature").state == "unavailable"
 
 
+async def test_freeze_outdoor_from_the_hubs_probe(hass: HomeAssistant, entry, fake_hub):
+    """An outdoor probe without weather: 'now' is the probe (attribute source), 'in 1 hour' is unknown."""
+    hub = f"lynnai_hub_{HUB_ID.lower()}"
+    await fake_hub.push(0x11, struct.pack("<BhhBBB", 1 | 4 | 8, -120, 0x7FFF, 5, 10, 0))
+    await _settle(hass, lambda: hass.states.get(f"sensor.{hub}_outdoor_temperature") is not None)
+    now = hass.states.get(f"sensor.{hub}_outdoor_temperature")
+    assert now.state == "-1.2" and now.attributes["source"] == "sensor"
+    assert hass.states.get(f"sensor.{hub}_outdoor_in_1_hour").state == "unavailable"
+    await fake_hub.push(0x11, struct.pack("<BhhBBB", 1 | 4, 760, 650, 5, 10, 0))
+    await _settle(hass, lambda: hass.states.get(f"sensor.{hub}_outdoor_in_1_hour").state == "6.5")
+    assert hass.states.get(f"sensor.{hub}_outdoor_temperature").attributes["source"] == "weather"
+
+
+async def test_freeze_settings(hass: HomeAssistant, entry, fake_hub):
+    """Freeze protection on/off and its two temperatures, on the hub device: shown from CMD_FREEZE, changed with
+    'hub freeze_*=' requests (one key each); a pair the hub would reject is refused here with a message."""
+    from homeassistant.exceptions import ServiceValidationError
+
+    hub = f"lynnai_hub_{HUB_ID.lower()}"
+    sw, act, prot = (f"switch.{hub}_freeze_protection", f"number.{hub}_freeze_protection_trigger_temperature",
+                     f"number.{hub}_freeze_protection_heating_temperature")
+    assert hass.states.get(sw) is None and hass.states.get(act) is None      # until the hub reports freeze protection
+    await fake_hub.push(0x11, struct.pack("<BhhBBB", 4, 760, 650, 5, 10, 0))
+    await _settle(hass, lambda: hass.states.get(prot) is not None and hass.states.get(sw) is not None)
+    assert hass.states.get(sw).state == "off"
+    assert hass.states.get(act).state == "5" and hass.states.get(prot).state == "10"
+    assert hass.states.get(act).attributes["min"] == 1 and hass.states.get(act).attributes["max"] == 15
+    assert hass.states.get(prot).attributes["min"] == 5 and hass.states.get(prot).attributes["max"] == 25
+
+    async def press(domain, service, entity_id, **data):
+        fake_hub.requests.clear()
+        await hass.services.async_call(domain, service, {"entity_id": entity_id, **data}, blocking=True)
+        await _settle(hass, lambda: bool(fake_hub.requests))
+        await asyncio.sleep(0.05)
+        return list(fake_hub.requests)
+
+    assert await press("switch", "turn_on", sw) == ["hub freeze_en=1"]
+    assert await press("number", "set_value", act, value=7) == ["hub freeze_on=7"]
+    assert await press("number", "set_value", prot, value=12) == ["hub freeze_set=12"]
+    await fake_hub.push(0x11, struct.pack("<BhhBBB", 1 | 4, 760, 650, 7, 12, 0))     # the hub answers with its settings
+    await _settle(hass, lambda: hass.states.get(sw).state == "on")
+    assert hass.states.get(act).state == "7" and hass.states.get(prot).state == "12"
+    assert await press("switch", "turn_off", sw) == ["hub freeze_en=0"]
+
+    fake_hub.requests.clear()
+    for entity_id, value in ((act, 11), (prot, 8)):                  # protect must stay >= act + 2 (12 / 7 now)
+        with pytest.raises(ServiceValidationError):
+            await hass.services.async_call("number", "set_value", {"entity_id": entity_id, "value": value}, blocking=True)
+    await asyncio.sleep(0.1)
+    assert fake_hub.requests == []
+    assert await press("number", "set_value", act, value=10) == ["hub freeze_on=10"]   # exactly 2 below: allowed
+
+
+async def test_freeze_outdoor_condition(hass: HomeAssistant, entry, fake_hub):
+    """The outdoor condition (protect only while outdoor ≤ it, 30 = always) on the hub device: from the byte after the
+    room list (absent on older hubs → 0), changed with 'hub freeze_out='."""
+    from homeassistant.exceptions import ServiceValidationError
+
+    hub = f"lynnai_hub_{HUB_ID.lower()}"
+    out = f"number.{hub}_freeze_protection_outdoor_condition"
+    await fake_hub.push(0x11, struct.pack("<BhhBBB", 4, 760, 650, 5, 10, 0))          # older hub: no byte
+    await _settle(hass, lambda: hass.states.get(out) is not None)
+    st = hass.states.get(out)
+    assert st.state == "0" and st.attributes["min"] == -30 and st.attributes["max"] == 30
+    await fake_hub.push(0x11, struct.pack("<BhhBBBb", 1 | 2 | 4, 760, 650, 5, 10, 0, 30))
+    await _settle(hass, lambda: hass.states.get(out).state == "30")
+    assert hass.states.get(f"binary_sensor.{hub}_freeze_protection").attributes["freezing"] is True
+    fake_hub.requests.clear()
+    await hass.services.async_call("number", "set_value", {"entity_id": out, "value": -4}, blocking=True)
+    await _settle(hass, lambda: bool(fake_hub.requests))
+    assert fake_hub.requests == ["hub freeze_out=-4"]
+    with pytest.raises(Exception):                   # out of range: HA's own number check (or ours) refuses it
+        await hass.services.async_call("number", "set_value", {"entity_id": out, "value": 31}, blocking=True)
+    fake_hub.requests.clear()
+    with pytest.raises(ServiceValidationError):
+        await entry.runtime_data.set_freeze_outdoor(-31)
+    assert fake_hub.requests == []
+
+
 async def test_room_pressure(hass: HomeAssistant, entry, fake_hub):
     """Pressure appears on the room sensor only once the hub sends it (older firmware never does)."""
     s = hass.states

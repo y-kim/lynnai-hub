@@ -29,6 +29,7 @@
 #include "hub_crypt.h"
 #include "hub_tariff.h"
 #include "hub_freeze.h"
+#include "hub_location.h"
 #include "hub_ota.h"
 #include "hub_dbgkey.h"
 #include "hub_devs.h"
@@ -398,13 +399,18 @@ static esp_err_t redirect(httpd_req_t *req, const char *to)
 
 static esp_err_t login_page(httpd_req_t *req, const char *msg)
 {
-    char b[640] = "<h1>관리 화면</h1>";
+    char b[1024] = "<h1>관리 화면</h1>";
     if (msg) {
         strlcat(b, "<p class=warn>", sizeof(b)); cat_esc(b, sizeof(b), msg); strlcat(b, "</p>", sizeof(b));
     }
     strlcat(b, "<div class=card><form method=post action=/login><label>관리자 암호</label>"
                "<input name=pw type=password autofocus><button>로그인</button></form>"
                "<p class=muted>처음 설정할 때 정한 관리자 암호입니다.</p></div>", sizeof(b));
+    /* 위치 도우미(geo.html)에서 #loc= 로 돌아왔는데 로그인 페이지인 경우(세션 쿠키가 SameSite=Strict 라 다른 사이트에서 넘어온
+     * 이동엔 쿠키가 안 붙는다): 관리 화면이 연 창이면 좌표를 그 화면에 넘기고 닫는다. 아니면 로그인 뒤에도 #loc 가 남게 */
+    strlcat(b, "<script>(function(){var h=location.hash;if(!/^#loc=/.test(h))return;"
+               "try{if(window.opener&&opener.location.host==location.host&&opener.geoTake){opener.geoTake(h);window.close();return}}catch(e){}"
+               "var f=document.querySelector('form[action=\"/login\"]');if(f)f.action='/login'+h})()</script>", sizeof(b));
     return send_page(req, "관리 화면", b, NULL);
 }
 
@@ -444,17 +450,27 @@ static const char ADMIN_EXTRA[] =
     "border-radius:10px;color:#fff;z-index:9;box-shadow:0 4px 16px #000a;background:'+(k?'#1d5c2e':'#7a1f1f');"
     "document.body.appendChild(e);setTimeout(function(){e.remove()},ms||4500)}"
     "var am=document.getElementById('amsg');if(am&&window._ajx>1)toast(am.textContent,am.className=='ok');"
-    /* 동파 방지 '이 기기 위치로 채우기': 브라우저는 https 에서만 위치를 주므로 http 관리 화면이면 HTTPS 도우미(geo.html)를 거쳐
-     * /admin#loc=<위도>,<경도> 로 돌아온다. 칸만 채우고 저장은 사람이 누른다. */
-    "function putLoc(la,lo){var f=document.querySelector('form[action=\"/admin/freeze\"]');if(!f)return;"
+    /* 허브 위치 '이 기기 위치로 채우기': 브라우저는 https 에서만 위치를 주므로 http 관리 화면이면 HTTPS 도우미(geo.html)를 새 창으로
+     * 열고, 그 창이 허브 주소(/admin#loc=<위도>,<경도>)로 돌아오면 여기서 좌표를 읽고 창을 닫는다 — 돌아온 창은 다른 사이트에서
+     * 넘어온 이동이라 세션 쿠키(SameSite=Strict)가 안 붙어 로그인 페이지가 뜨지만, 같은 허브 주소라 이 화면이 주소를 읽을 수 있다.
+     * 창이 막히면 이 화면에서 바로 도우미로 갔다 온다(로그인 페이지가 #loc 를 로그인 뒤까지 넘김). 칸만 채우고 저장은 사람이. */
+    "function putLoc(la,lo){var f=document.querySelector('form[action=\"/admin/location\"]');if(!f)return;"
     "var e=f.elements;e.lat.value=la;e.lon.value=lo;e.lat.dispatchEvent(new Event('input',{bubbles:true}));"
     "if(f.scrollIntoView)f.scrollIntoView({block:'center'});toast('위치를 채웠습니다 — 저장을 누르세요',true)}"
+    "window.geoTake=function(h){var m=/^#loc=(-?[0-9.]+),(-?[0-9.]+)$/.exec(h||'');if(!m)return false;"
+    "if(h!==window._gl){window._gl=h;putLoc(m[1],m[2])}return true};"
     "window.geoLoc=function(){if(window.isSecureContext&&navigator.geolocation){"
     "navigator.geolocation.getCurrentPosition(function(p){putLoc(p.coords.latitude.toFixed(4),p.coords.longitude.toFixed(4))},"
     "function(){toast('위치를 받지 못했습니다',false)},{timeout:20000});return}"
-    "location.href='" GEO_HELPER_URL "#hub='+encodeURIComponent(location.origin)};"
-    "var gl=/^#loc=(-?[0-9.]+),(-?[0-9.]+)$/.exec(location.hash);"
-    "if(gl){history.replaceState(null,'',location.pathname+location.search);putLoc(gl[1],gl[2])}"
+    "var u='" GEO_HELPER_URL "#hub='+encodeURIComponent(location.origin),w=window.open(u,'lynnai_geo');"
+    "if(!w){location.href=u;return}"
+    "var n=0,t=setInterval(function(){var h=null;if(++n>600||w.closed){clearInterval(t);return}"
+    "try{if(w.location.host==location.host)h=w.location.hash}catch(e){}"
+    "if(h&&geoTake(h)){clearInterval(t);try{w.close()}catch(e){}}},400)};"
+    "var gl=location.hash;"
+    "if(/^#loc=/.test(gl)){history.replaceState(null,'',location.pathname+location.search);"
+    "var dn=false;try{if(window.opener&&opener.location.host==location.host&&opener.geoTake){dn=opener.geoTake(gl);if(dn)window.close()}}catch(e){}"
+    "if(!dn)geoTake(gl)}"
     "if(!window._ajx){window._ajx=1;var lb;"
     "document.addEventListener('click',function(e){var b=e.target.closest&&e.target.closest('button');if(b)lb=b},true);"
     "document.addEventListener('submit',function(e){var f=e.target,a=f.getAttribute('action')||'';"
@@ -543,6 +559,7 @@ static esp_err_t admin_page(httpd_req_t *req, const char *msg, bool ok)
     if (hub_plugin_enabled("gas") || hub_rinnai_has_boiler(NULL)) {   /* 셀 것(계량기·보일러 누계)이 없으면 요금 카드도 숨긴다 */
         hub_tariff_render(b, cap); FLUSH();    /* 가스 요금(사용량 기준·자동/수동 + 월별 그래프) */
     }
+    hub_location_render(b, cap); FLUSH();  /* 허브 위치(날씨: 동파 방지·저온 경고) */
     hub_freeze_render(b, cap); FLUSH();    /* 동파 방지(바깥 영하 + 방 온도) */
     hub_upstream_render(b, cap); FLUSH();  /* 멀티 허브(중심/위성) + 이 허브 라벨 — 플러그인 아래로 */
     hub_crypt_render(b, cap); FLUSH();     /* 저장 데이터 암호화 */
@@ -962,6 +979,17 @@ static esp_err_t freeze_post(httpd_req_t *req)
     return admin_page(req, msg[0] ? msg : (ok ? "저장" : "잘못된 요청"), ok);
 }
 
+static esp_err_t location_post(httpd_req_t *req)
+{
+    log_req(req);
+    if (!authed(req)) {
+        return login_page(req, "로그인이 필요합니다");
+    }
+    char body[160], msg[128] = "";
+    bool ok = read_body(req, body, sizeof(body)) >= 0 && hub_location_apply(body, msg, sizeof(msg));
+    return admin_page(req, msg[0] ? msg : (ok ? "저장" : "잘못된 요청"), ok);
+}
+
 static esp_err_t upstream_post(httpd_req_t *req)
 {
     log_req(req);
@@ -1352,6 +1380,8 @@ esp_err_t hub_portal_start(hub_state_t *st)
     httpd_register_uri_handler(srv, &trns);
     const httpd_uri_t upst = { .uri = "/admin/upstream", .method = HTTP_POST, .handler = upstream_post };
     const httpd_uri_t frz = { .uri = "/admin/freeze", .method = HTTP_POST, .handler = freeze_post };
+    const httpd_uri_t loc = { .uri = "/admin/location", .method = HTTP_POST, .handler = location_post };
+    httpd_register_uri_handler(srv, &loc);
     httpd_register_uri_handler(srv, &upst);
     httpd_register_uri_handler(srv, &frz);
     const httpd_uri_t mode = { .uri = "/admin/mode", .method = HTTP_POST, .handler = mode_post };

@@ -292,9 +292,10 @@ class HubTemperature(HubEntity, SensorEntity):
 
 
 class Outdoor(HubEntity, SensorEntity):
-    """Outdoor temperature the hub fetches (Open-Meteo, every 15 minutes, whenever a location is set on its freeze
-    protection card): now, and the forecast for 1 hour from now. The lower of the two decides freezing and the
-    low-temperature warning's outdoor condition."""
+    """Outdoor temperature the hub works with: now — from its own outdoor probe when one is assigned, else the weather
+    (Open-Meteo, every 15 minutes, whenever a location is set on its freeze protection card) — and the weather's forecast
+    for 1 hour from now. Each may be unknown on its own (a probe without a location gives 'now' only). The lower of the
+    known ones decides freezing and the low-temperature warning's outdoor condition."""
 
     _attr_device_class = SensorDeviceClass.TEMPERATURE
     _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
@@ -315,3 +316,10 @@ class Outdoor(HubEntity, SensorEntity):
         if f is None:
             return None
         return f.outdoor_1h if self._next else f.outdoor
+
+    @property
+    def extra_state_attributes(self) -> dict[str, str] | None:
+        f = self.hub.freeze
+        if self._next or f is None or f.outdoor_source is None:
+            return None
+        return {"source": f.outdoor_source}        # "sensor" = the hub's outdoor probe, "weather" = Open-Meteo

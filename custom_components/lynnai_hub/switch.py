@@ -1,4 +1,4 @@
-"""Boiler switches, the per-room reservation switch, and the hub's automatic fallback."""
+"""Boiler switches, the per-room reservation switch, the hub's automatic fallback and its freeze protection."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import LynnaiConfigEntry
-from .entity import BoilerEntity, HubModeEntity, ZoneEntity, setup_dynamic
+from .entity import BoilerEntity, FreezeEntity, HubModeEntity, ZoneEntity, setup_dynamic
 
 BOILER_SWITCHES = ("power", "heat", "away", "hotwater", "preheat")
 
@@ -24,6 +24,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: LynnaiConfigEntry, async
         out += [TimeModeSwitch(hass, hub, entry.entry_id, mac, z) for mac, zones in hub.zones.items() for z in zones]
         if hub.mode is not None:
             out.append(AutoFallbackSwitch(hub, entry.entry_id))
+        if hub.freeze is not None:
+            out.append(FreezeSwitch(hub, entry.entry_id))
         return out
 
     entry.async_on_unload(setup_dynamic(hass, entry.entry_id, async_add_entities, make))
@@ -114,3 +116,23 @@ class AutoFallbackSwitch(HubModeEntity, SwitchEntity):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self.hub.set_auto_fallback(False)
+
+
+class FreezeSwitch(FreezeEntity, SwitchEntity):
+    """Freeze protection on/off. The hub refuses to turn it on without a location (weather) or an outdoor probe,
+    unless its outdoor condition is 30 (regardless of outdoor); the switch then stays off."""
+
+    _attr_icon = "mdi:snowflake-thermometer"
+
+    def __init__(self, hub, entry_id: str) -> None:
+        super().__init__(hub, entry_id, "freeze_enabled")
+
+    @property
+    def is_on(self) -> bool | None:
+        return self.hub.freeze.enabled if self.hub.freeze else None
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self.hub.set_freeze_enabled(True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self.hub.set_freeze_enabled(False)

@@ -101,6 +101,9 @@ def test_freeze_frame():
     hub.handle_message(p.CMD_FREEZE, _freeze(1 | 2, 0x7FFF, 0x7FFF, []))
     assert hub.freeze.outdoor is None and hub.freeze.outdoor_1h is None and hub.freeze_rooms() == []
     assert p.decode_freeze(b"\x01") is None                                           # too short
+    assert hub.freeze.outdoor_c == 0                                                  # older hub: no outdoor condition byte
+    hub.handle_message(p.CMD_FREEZE, _freeze(1 | 2 | 4, 760, 650, []) + bytes([30]))  # 30 = regardless of outdoor
+    assert hub.freeze.outdoor_c == 30 and hub.freeze.freezing
 
 
 def test_cold_rooms_outdoor_condition():
@@ -122,6 +125,12 @@ def test_cold_rooms_outdoor_condition():
     assert hub.cold_rooms("a1b2c3") == [("d4e5f6", "z1")]                      # 1.5 °C now but −0.2 °C in an hour
     hub.handle_message(p.CMD_FREEZE, _freeze(0, 0x7FFF, 0x7FFF, []))
     assert hub.cold_rooms("a1b2c3") == [("d4e5f6", "z1")]                      # outdoor unknown: condition ignored
+    hub.handle_message(p.CMD_FREEZE, _freeze(4 | 8, -50, 0x7FFF, []))           # outdoor probe without weather: now only
+    assert hub.cold_rooms("a1b2c3") == [("d4e5f6", "z1")]
+    hub.handle_message(p.CMD_FREEZE, _freeze(4 | 8, 150, 0x7FFF, []))
+    assert hub.cold_rooms("a1b2c3") == []                                      # 1.5 °C known, the hour unknown
+    hub.handle_message(p.CMD_FREEZE, _freeze(0, 0x7FFF, -20, []))
+    assert hub.cold_rooms("a1b2c3") == [("d4e5f6", "z1")]                      # only the forecast known
 
 
 def test_room_pressure_keeps_its_last_value():

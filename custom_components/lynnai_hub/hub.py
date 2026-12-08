@@ -7,11 +7,12 @@ from datetime import datetime
 import logging
 import time
 
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.util import dt as dt_util
 
 from . import protocol as p
 from .client import HubClient, HubError
+from .const import DOMAIN
 
 # Most boilers/thermostats one hub can report (the firmware's tables are smaller). Anything beyond is ignored, so a
 # misbehaving peer cannot make thousands of devices and entities.
@@ -300,8 +301,8 @@ class LynnaiHub:
     def cold_outdoor_met(self, boiler_mac: str) -> bool:
         """Whether the outdoor condition of the low-temperature warning holds (same rule as the SmartThings driver)."""
         lim = self.cold_outdoor.get(boiler_mac, COLD_OUTDOOR_ANY)
-        f = self.freeze
-        outdoor = min(f.outdoor, f.outdoor_1h) if f and f.outdoor is not None and f.outdoor_1h is not None else None  # lower of now / in 1 h
+        # the lower of the known ones (now / in 1 h): an outdoor probe without weather gives 'now' only
+        outdoor = self.freeze.outdoor_low if self.freeze else None
         met = (outdoor is None or lim >= COLD_OUTDOOR_ANY or outdoor <= lim
                or (self._cold_gate.get(boiler_mac, False) and outdoor < lim + COLD_HYSTERESIS))
         self._cold_gate[boiler_mac] = met
@@ -333,6 +334,42 @@ class LynnaiHub:
 
     async def set_preheat_off(self, minutes: int) -> None:
         await self._send([p.hub_preheat_off_cmd(minutes)])
+
+    async def set_freeze_enabled(self, on: bool) -> None:
+        await self._send([p.hub_freeze_enable_cmd(on)])
+
+    async def set_freeze_act(self, celsius: float) -> None:
+        """Protect a room at or below this. Checked here against the hub's protect temperature as well, so a value the
+        hub would reject gives a message instead of silently snapping back."""
+        c = int(round(celsius))
+        lo, hi = p.FREEZE_ACT_RANGE
+        protect = self.freeze.protect_c if self.freeze else None
+        if not lo <= c <= hi or (protect is not None and protect < c + p.FREEZE_GAP):
+            raise ServiceValidationError(
+                translation_domain=DOMAIN, translation_key="freeze_act",
+                translation_placeholders={"min": str(lo), "max": str(min(hi, protect - p.FREEZE_GAP) if protect is not None else hi)})
+        await self._send([p.hub_freeze_act_cmd(c)])
+
+    async def set_freeze_protect(self, celsius: float) -> None:
+        """Heat a protected room to this (at least the act temperature + 2)."""
+        c = int(round(celsius))
+        lo, hi = p.FREEZE_PROTECT_RANGE
+        act = self.freeze.act_c if self.freeze else None
+        if not lo <= c <= hi or (act is not None and c < act + p.FREEZE_GAP):
+            raise ServiceValidationError(
+                translation_domain=DOMAIN, translation_key="freeze_protect",
+                translation_placeholders={"min": str(max(lo, act + p.FREEZE_GAP) if act is not None else lo), "max": str(hi)})
+        await self._send([p.hub_freeze_protect_cmd(c)])
+
+    async def set_freeze_outdoor(self, celsius: float) -> None:
+        """Protect only while the outdoor temperature is at or below this (-30..30, 30 = regardless of outdoor)."""
+        c = int(round(celsius))
+        lo, hi = p.FREEZE_OUTDOOR_RANGE
+        if not lo <= c <= hi:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN, translation_key="freeze_outdoor",
+                translation_placeholders={"min": str(lo), "max": str(hi)})
+        await self._send([p.hub_freeze_outdoor_cmd(c)])
 
     async def set_boiler_switch(self, mac: str, name: str, on: bool) -> None:
         _pos, code = p.BOILER_SWITCHES[name]

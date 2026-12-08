@@ -134,7 +134,8 @@ class GasNoPulse(PluginEntity, BinarySensorEntity):
 
 class FreezeGuard(HubEntity, BinarySensorEntity):
     """On while the hub is heating a room to keep it from freezing (turned on on the hub's admin page). The rooms are
-    in `rooms`; `enabled` / `freezing` tell whether it is on and whether today counts as freezing."""
+    in `rooms`; `enabled` / `freezing` tell whether it is on and whether the outdoor condition holds (protection
+    possible — outdoor at or below the hub's outdoor condition, or always when that is 30)."""
 
     _attr_device_class = BinarySensorDeviceClass.RUNNING
     _attr_icon = "mdi:snowflake-thermometer"

@@ -7,6 +7,7 @@ import time
 from collections.abc import Callable, Iterable
 from typing import Any
 
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import device_registry as dr
@@ -153,6 +154,17 @@ class HubModeEntity(HubEntity):
     @property
     def available(self) -> bool:
         return self.hub.connected and self.hub.mode is not None
+
+
+class FreezeEntity(HubEntity):
+    """A freeze protection setting of the hub (the same one as on its admin page). Firmware before v1.4 reports no
+    freeze protection and has none of these; v1.4 answers every change with its settings (CMD_FREEZE)."""
+
+    _attr_entity_category = EntityCategory.CONFIG
+
+    @property
+    def available(self) -> bool:
+        return self.hub.connected and self.hub.freeze is not None
 
 
 class PluginEntity(LynnaiEntity):

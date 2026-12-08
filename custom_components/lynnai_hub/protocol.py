@@ -40,8 +40,11 @@ CMD_BOILCFG = 0x0C   # boiler settings: [hot water preheat auto-off, minutes, 0 
 CMD_MODELS = 0x0D    # model codes: ([kind][mac3][code]) * n — picks the temperature tables
 CMD_LABELS = 0x0E    # hub labels: ([kind][mac3][len][utf8 label]) * n — floor label, prefixed to room names (hub v0.9)
 CMD_BILL = 0x0F      # this billing period's gas: [basis 1 meter|2 boiler][litres u32][estimated bill, won u32]; [0] = unknown
-CMD_FREEZE = 0x11    # freeze protection: [bits 1 on 2 freezing 4 outdoor known][outdoor s16][24 h low s16] 1/100 °C, 0x7FFF
-                     # unknown, [act °C][protect °C][n]([9][mac 3][a0 1-7]) * n rooms being protected (hub v1.4)
+CMD_FREEZE = 0x11    # freeze protection: [bits 1 on 2 outdoor condition met (protection possible) 4 outdoor now known
+                     # 8 'now' is the hub's own outdoor probe][outdoor now s16][outdoor in 1 h s16] 1/100 °C, each 0x7FFF =
+                     # unknown (independently: a probe without weather gives now only), [act °C][protect °C]
+                     # [n]([9][mac 3][a0 1-7]) * n rooms being protected (hub v1.4), then [outdoor condition °C s8, 30 = always]
+                     # (absent from older hubs → 0)
 CMD_WATER = 0x10     # heating water sensor (DS18B20): [supply s16][return s16]([outdoor s16] hub v1.4+) 1/100 °C,
                      # 0x7FFF = that probe missing / not assigned
 
@@ -247,22 +250,31 @@ def decode_bill(payload: bytes) -> BillState | None:
 
 @dataclass
 class FreezeState:
-    """Freeze protection run by the hub: while it freezes outside (the outdoor temperature now or in 1 hour at or below
-    0 °C, or the weather unknown) a room that drops to `act_c` while off/away/reserved/in time mode is heated
-    to `protect_c` and put back afterwards. `rooms` = (thermostat mac, slot a0 1-7) being protected now."""
+    """Freeze protection run by the hub: while the outdoor condition holds (the lower of the known outdoor temperatures
+    now / in 1 hour at or below `outdoor_c`, 30 = always, or the outdoor temperature unknown) a room that drops to
+    `act_c` while off/away/reserved/in time mode is heated to `protect_c` and put back afterwards.
+    `rooms` = (thermostat mac, slot a0 1-7) being protected now. `freezing` = the outdoor condition holds."""
     enabled: bool
     freezing: bool
     outdoor: float | None
-    outdoor_1h: float | None        # forecast for 1 hour from now
+    outdoor_1h: float | None        # forecast for 1 hour from now; known or not independently of `outdoor`
     act_c: int
     protect_c: int
     rooms: list[tuple[str, int]]
+    outdoor_source: str | None = None   # where `outdoor` comes from: "sensor" (the hub's outdoor probe) or "weather"
+    outdoor_c: int = 0                  # outdoor condition °C (-30..30, 30 = regardless of outdoor); older hubs: 0
+
+    @property
+    def outdoor_low(self) -> float | None:
+        """The lower of the known outdoor values (now / in 1 h) — what decides freezing and the warning's condition."""
+        known = [v for v in (self.outdoor, self.outdoor_1h) if v is not None]
+        return min(known) if known else None
 
 
 def decode_freeze(payload: bytes) -> FreezeState | None:
     if len(payload) < 8:
         return None
-    flags, now, low, act, protect, n = struct.unpack_from("<BhhBBB", payload)
+    flags, now, nxt, act, protect, n = struct.unpack_from("<BhhBBB", payload)
     known = bool(flags & 4) and now != WATER_NONE
     rooms = []
     for i in range(n):
@@ -270,8 +282,11 @@ def decode_freeze(payload: bytes) -> FreezeState | None:
         if len(payload) < p + 5:
             break
         rooms.append((payload[p + 1:p + 4].hex(), payload[p + 4]))
-    return FreezeState(bool(flags & 1), bool(flags & 2), now / 100 if known else None, low / 100 if known else None,
-                       act, protect, rooms)
+    tail = 8 + n * 5                        # one byte after the room list: outdoor condition (s8); older hubs send none
+    out_c = struct.unpack_from("<b", payload, tail)[0] if len(payload) > tail else 0
+    return FreezeState(bool(flags & 1), bool(flags & 2), now / 100 if known else None,
+                       nxt / 100 if nxt != WATER_NONE else None, act, protect, rooms,
+                       ("sensor" if flags & 8 else "weather") if known else None, out_c)
 
 
 @dataclass
@@ -548,6 +563,32 @@ def hub_fallback_cmd(on: bool) -> str:
 
 def hub_preheat_off_cmd(minutes: int) -> str:
     return f"hub preoff={minutes}"
+
+
+# Freeze protection settings (hub v1.4): one key per request. The hub checks and saves it and answers with CMD_FREEZE
+# either way (a rejected value just comes back unchanged). Enabling needs a location or an outdoor probe on the hub,
+# unless the outdoor condition is 30 (always).
+FREEZE_ACT_RANGE = (1, 15)      # protect a room at or below this, default 5
+FREEZE_PROTECT_RANGE = (5, 25)  # heat it to this, default 10
+FREEZE_GAP = 2                  # protect >= act + 2
+FREEZE_OUTDOOR_RANGE = (-30, 30)  # protect only while outdoor is at or below this, default 0
+FREEZE_OUTDOOR_ANY = 30           # ... this or above = regardless of outdoor
+
+
+def hub_freeze_enable_cmd(on: bool) -> str:
+    return f"hub freeze_en={onoff(on)}"
+
+
+def hub_freeze_act_cmd(celsius: int) -> str:
+    return f"hub freeze_on={celsius}"
+
+
+def hub_freeze_protect_cmd(celsius: int) -> str:
+    return f"hub freeze_set={celsius}"
+
+
+def hub_freeze_outdoor_cmd(celsius: int) -> str:
+    return f"hub freeze_out={celsius}"
 
 
 def boiler_cmd(mac: str, code: str, value: str) -> str:

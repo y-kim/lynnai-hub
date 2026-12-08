@@ -73,6 +73,17 @@ def test_water_outdoor_probe():
     assert p.decode_water(struct.pack("<hhh", 6543, 5212, 0x7FFF)).outdoor is None
 
 
+def test_freeze_now_and_in_an_hour_are_independent():
+    f = p.decode_freeze(struct.pack("<BhhBBB", 1 | 4 | 8, -120, 0x7FFF, 5, 10, 0))   # outdoor probe, no weather
+    assert (f.outdoor, f.outdoor_1h, f.outdoor_source, f.outdoor_low) == (-1.2, None, "sensor", -1.2)
+    f = p.decode_freeze(struct.pack("<BhhBBB", 1 | 4, 760, 650, 5, 10, 0))
+    assert (f.outdoor, f.outdoor_1h, f.outdoor_source, f.outdoor_low) == (7.6, 6.5, "weather", 6.5)
+    f = p.decode_freeze(struct.pack("<BhhBBB", 1, 0x7FFF, -20, 5, 10, 0))          # forecast only
+    assert (f.outdoor, f.outdoor_1h, f.outdoor_source, f.outdoor_low) == (None, -0.2, None, -0.2)
+    f = p.decode_freeze(struct.pack("<BhhBBB", 1, 0x7FFF, 0x7FFF, 5, 10, 0))
+    assert (f.outdoor, f.outdoor_1h, f.outdoor_low) == (None, None, None)
+
+
 def test_links_pairs_plugins():
     links = p.decode_links(bytes([6]) + bytes.fromhex("a1b2c3") + bytes([9]) + bytes.fromhex("d4e5f6"))
     assert links == {(6, "a1b2c3"), (9, "d4e5f6")}
@@ -146,3 +157,18 @@ def test_half_degree_hot_water():
     assert p.snap(37.4, half, 36) == 37.5
     assert p.snap(43.5, half, 60) == 43             # not in the table: step down
     assert p.hot_water_value(37.5) == "25,df=5" and p.hot_water_value(45) == "2D,df=0"
+
+
+def test_freeze_setting_requests():
+    assert p.hub_freeze_enable_cmd(True) == "hub freeze_en=1" and p.hub_freeze_enable_cmd(False) == "hub freeze_en=0"
+    assert p.hub_freeze_act_cmd(5) == "hub freeze_on=5" and p.hub_freeze_protect_cmd(10) == "hub freeze_set=10"
+    assert p.hub_freeze_outdoor_cmd(-3) == "hub freeze_out=-3" and p.hub_freeze_outdoor_cmd(30) == "hub freeze_out=30"
+
+
+def test_freeze_outdoor_condition_byte():
+    """One signed byte after the room list = the outdoor condition (30 = always); older hubs send none → 0."""
+    head = struct.pack("<BhhBBB", 1 | 2 | 4, 760, 650, 5, 10, 1) + bytes([9]) + bytes.fromhex("d4e5f6") + bytes([7])
+    assert p.decode_freeze(head).outdoor_c == 0
+    f = p.decode_freeze(head + struct.pack("<b", -5))
+    assert f.outdoor_c == -5 and f.rooms == [("d4e5f6", 7)]
+    assert p.decode_freeze(struct.pack("<BhhBBBb", 1 | 2, 0x7FFF, 0x7FFF, 5, 10, 0, 30)).outdoor_c == 30
