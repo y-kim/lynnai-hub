@@ -52,6 +52,7 @@ cap("connectbook02461.reserveHours", { "hours" }, { "setHours" })
 -- temperature / humidity / gas
 cap("temperatureMeasurement", { "temperature" }, {})
 cap("relativeHumidityMeasurement", { "humidity" }, {})
+cap("atmosphericPressureMeasurement", { "atmosphericPressure" }, {})
 cap("gasMeter", { "gasMeterVolume" }, {})
 cap("refresh", {}, { "refresh" })
 -- 커스텀
@@ -93,7 +94,8 @@ local function mk_device(key, label, profile, parent)
   function d:supports_capability_by_id(id, comp)
     -- 프로필에서 optional 이 아닌 것(상태 글자·상태 카드·온도·새로고침 등)은 늘 지원 — 실제 라이브러리와 같게
     local OPTIONAL = { switch = true, mode = true, thermostatHeatingSetpoint = true, ["connectbook02461.reserveHours"] = true, ["connectbook02461.roomWatch"] = true, ["connectbook02461.freezeGuard"] = true,
-      thermostatMode = true, thermostatWaterHeatingSetpoint = true, ["connectbook02461.boilerGasBill"] = true }
+      thermostatMode = true, thermostatWaterHeatingSetpoint = true, ["connectbook02461.boilerGasBill"] = true,
+      relativeHumidityMeasurement = true, atmosphericPressureMeasurement = true }
     if not OPTIONAL[id] then return true end
     local cc = self._caps[comp]
     if cc == nil then return true end     -- 메타데이터 적용 전엔 전부 지원
@@ -1331,6 +1333,52 @@ fz(0, 0x7FFF, 0x7FFF, {})
 check(rw("cold") == "alert", "바깥 온도 모름 → 조건 없이 경고")
 fz(4, 150, -20, {})
 check(rw("cold") == "alert", "지금 1.5°C 라도 1시간 뒤 −0.2°C → 경고")
+
+print("[온습도계 기압] 0x03 뒤에 붙은 기압(u16 1/10 hPa, 0 없음), 옛 4바이트도 그대로, 고도가 붙은 8바이트 판은 고도만 무시")
+reset()
+msg(CMD.PLUGINS, string.char(1, 0, 0))
+local function rv(attr) local v = lastv("room", "main", attr); return type(v) == "table" and v.value or v end
+local function rcaps() local r = driver._children["room"]; return r and r._caps.main or {} end
+msg(CMD.ROOM, string.pack("<i2i2", 2250, 4000))                         -- 옛 펌웨어(4바이트)
+local rm = driver._children["room"]
+check(rm ~= nil and created["room"].profile == "lynnai-room", "옛 프레임 → 온습도계 기기(lynnai-room)")
+check(rv("temperature") == 22.5 and rv("humidity") == 40, "온도 22.5 · 습도 40")
+check(rcaps()["relativeHumidityMeasurement"] and not rcaps()["atmosphericPressureMeasurement"], "습도만 켬(기압 칸 없음)")
+check(lastv("room", "main", "atmosphericPressure") == nil, "기압은 안 보냄")
+local n_t = 0; for _, e in ipairs(emitted) do if e.key == "room" and e.attr == "temperature" then n_t = n_t + 1 end end
+msg(CMD.ROOM, string.pack("<i2i2I2", 2250, 4000, 10132))                -- BME280: 기압 1013.2 hPa
+check(rcaps()["atmosphericPressureMeasurement"] and rcaps()["relativeHumidityMeasurement"], "기압이 오면 그 칸을 켬")
+local pv = lastv("room", "main", "atmosphericPressure")
+check(type(pv) == "table" and math.abs(pv.value - 1013.2) < 1e-9 and pv.unit == "hPa", "기압 1013.2 hPa")
+check(rm._fields["room_pres"] == true and rm._fields["room_hum"] == true, "본 값을 기기에 기억")
+local n_t2 = 0; for _, e in ipairs(emitted) do if e.key == "room" and e.attr == "temperature" then n_t2 = n_t2 + 1 end end
+check(n_t2 == n_t, "기압만 새로 와도 온도는 다시 안 보냄(따로 묶음)")
+msg(CMD.ROOM, string.pack("<i2i2I2i2", 2250, 4000, 10131, 361))          -- 고도가 붙은 8바이트(잠깐 있던 판)
+check(math.abs(rv("atmosphericPressure") - 1013.1) < 1e-9 and lastv("room", "main", "altitude") == nil
+  and not rcaps()["connectbook02461.altitude"], "8바이트: 기압만 갱신, 고도는 무시")
+msg(CMD.ROOM, string.pack("<i2i2I2", 2260, 4000, 0))                    -- 기압 센서가 잠깐 빠짐
+check(rcaps()["atmosphericPressureMeasurement"], "잠깐 빠져도 칸 구성 그대로")
+check(math.abs(rv("atmosphericPressure") - 1013.1) < 1e-9 and rv("temperature") == 22.6, "기압은 옛 값, 온도만 갱신")
+msg(CMD.ROOM, string.pack("<i2i2", 2270, 4100))                          -- 옛 프레임이 섞여도
+check(rv("temperature") == 22.7 and rcaps()["atmosphericPressureMeasurement"], "4바이트가 와도 그대로 동작")
+
+print("[온습도계 습도 없음] MPL3115A2 처럼 습도가 없는 센서: 습도 칸을 숨기고 기압은 보임")
+reset()
+msg(CMD.PLUGINS, string.char(1, 0, 0))
+msg(CMD.ROOM, string.pack("<i2i2I2", 2400, -32768, 9950))
+check(not rcaps()["relativeHumidityMeasurement"] and rcaps()["atmosphericPressureMeasurement"], "습도 없음 → 온도·기압만")
+check(rv("humidity") == nil and math.abs(rv("atmosphericPressure") - 995) < 1e-9, "기압 995.0")
+msg(CMD.ROOM, string.pack("<i2i2I2", 2400, 4500, 9950))                 -- 허브에서 습도 센서를 붙임
+check(rcaps()["relativeHumidityMeasurement"] and rv("humidity") == 45, "나중에 습도가 오면 습도 칸 켬")
+reset()
+msg(CMD.PLUGINS, string.char(1, 0, 0))
+msg(CMD.ROOM, string.pack("<i2i2", 2410, -32768))                        -- 옛 펌웨어 + 습도 없는 센서
+check(driver._children["room"] ~= nil and next(rcaps()) == nil and rv("temperature") == 24.1, "옛 프레임 습도 없음 → 온도만(습도 칸 숨김)")
+msg(CMD.PLUGINS, string.char(0, 0, 0))
+check(driver._children["room"] == nil, "플러그인 끔 → 기기 지움")
+msg(CMD.PLUGINS, string.char(1, 0, 0))
+msg(CMD.ROOM, string.pack("<i2i2", 2400, 4000))
+check(rcaps()["relativeHumidityMeasurement"] and not rcaps()["atmosphericPressureMeasurement"], "다시 만들면 본 것 기억도 새로")
 
 print("[불꽃] 상태 글 🔥 는 타는 항목 뒤: 보일러 실제 연소(니블 8 난방·9 온수), 방 밸브 열림(stat 0x40)")
 do

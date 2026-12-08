@@ -125,8 +125,15 @@ class LynnaiHub:
             room = p.decode_room(payload)
             if room is None:
                 return
-            # a humidity reading that appears later (sensor swapped) needs its entity too
-            new = self.room is None or (self.room.humidity is None and room.humidity is not None)
+            old = self.room
+            # Pressure (hub v1.4+, from whichever sensor the hub assigns) keeps its last value when one reading is
+            # missing, like a water probe that does not answer.
+            if old:
+                room = p.RoomSensorState(room.temperature, room.humidity,
+                                         room.pressure if room.pressure is not None else old.pressure)
+            # a reading that appears later (sensor swapped or assigned on the hub) needs its entity too
+            new = old is None or any(getattr(old, k) is None and getattr(room, k) is not None
+                                     for k in ("humidity", "pressure"))
             self.room = room
         elif cmd == p.CMD_WATER:
             water = p.decode_water(payload)

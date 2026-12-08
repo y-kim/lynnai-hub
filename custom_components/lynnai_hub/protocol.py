@@ -4,7 +4,8 @@ The hub relays the Rinnai devices' cloud link and forwards what it sees:
 
     hub -> us   0x01 state    [kind 6|9][last 3 MAC bytes][status blob (70)]
                 0x02 links    ([kind][mac3]) * n       devices connected right now
-                0x03 room     int16 x2                 temperature, humidity (x100; -32768 = no humidity)
+                0x03 room     int16 x2 (+ u16)         temperature, humidity (x100; -32768 = no humidity), then (hub v1.4+)
+                                                         pressure (1/10 hPa, 0 = none)
                 0x04 gas      uint32 x5                pulses, meter litres (0xFFFFFFFF = not set), last hour L, last 24 h L, flow L/h
                 0x05 plugins  [enabled][faulty][paused]  bit 1 = room sensor, bit 2 = gas meter, bit 4 = water sensor
                                                          (gas "faulty" = boiler burning but no meter pulses: a warning)
@@ -276,6 +277,7 @@ def decode_freeze(payload: bytes) -> FreezeState | None:
 class RoomSensorState:
     temperature: float
     humidity: float | None
+    pressure: float | None = None       # hPa (hub v1.4+, when a sensor with pressure is assigned)
 
 
 @dataclass
@@ -375,7 +377,11 @@ def decode_room(payload: bytes) -> RoomSensorState | None:
     if len(payload) < 4:
         return None
     t100, h100 = struct.unpack_from("<hh", payload)
-    return RoomSensorState(round(t100 / 100, 1), None if h100 == NO_HUMIDITY else round(h100 / 100))
+    pressure = None
+    if len(payload) >= 6:                # a short-lived build also sent altitude after it: ignored
+        (p10,) = struct.unpack_from("<H", payload, 4)
+        pressure = p10 / 10 if p10 else None
+    return RoomSensorState(round(t100 / 100, 1), None if h100 == NO_HUMIDITY else round(h100 / 100), pressure)
 
 
 def decode_water(payload: bytes) -> WaterState | None:

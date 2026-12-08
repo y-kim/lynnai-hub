@@ -4,7 +4,7 @@
 -- 기기는 종류(f06/f09)가 아니라 MAC 끝 3바이트(instance, 6 hex)로 식별한다 → 보일러 N대·써머스탯 N개.
 --   허브 → ST  0x01 상태 [종류 6|9][MAC끝3(3B)][70 상태 블롭]
 --              0x02 연결 ([종류][MAC끝3]) * n  (목록에 없으면 오프라인)
---              0x03 온습도 int16 x2   0x04 가스 u32 x5   0x05 플러그인 비트(+고장 비트)   0x06 노출 u32
+--              0x03 온습도 int16 x2(+ 기압 u16 1/10 hPa — 허브 v1.4~)   0x04 가스 u32 x5   0x05 플러그인 비트(+고장 비트)   0x06 노출 u32
 --              0x0f 이번 청구 기간 가스 [기준][L u32][원 u32] → 보일러 카드 '가스 요금'
 --   ST → 허브  0x00 명령 "f06@<mac> b1=1" / "f09@<mac> a0=7,d4=10" / "refresh" (여러 개는 ";")
 --               "hub mode=proxy" / "hub mode=standalone" (허브의 동작 모드 — 이것만 단독으로 보낸다)
@@ -1076,21 +1076,52 @@ end
 local FAULT_ROOM, FAULT_GAS, FAULT_WATER = 1, 2, 4
 local function faulty(parent, bit) return ((hub_state(parent).plug_fault or 0) & bit) ~= 0 end
 
+-- 온습도계(허브 플러그인 'room'): 온도는 늘, 습도·기압은 허브가 보내는 것만. 허브가 값마다 어느 센서(SHT31·BME280·
+-- MPL3115A2)를 쓸지 고르게 해서 어느 것이든 빠질 수 있다(습도 없음 = -32768, 기압 없음 = 0, 옛 펌웨어는 온습도 4바이트뿐).
+-- 고도(잠깐 있던 8바이트 판의 뒤 2바이트)는 뺐다 — 와도 무시한다.
+-- 카드에는 한 번이라도 온 것만 보인다(lynnai-room 의 optional capability 를 켜고 끈다) — 잠깐 빠져도 칸은 그대로 두려고
+-- 본 것은 기기에 기억한다(water_both 와 같은 방식). 첫 값에 습도가 없으면 습도 칸도 숨긴다(습도 없는 센서).
+local ROOM_OPT = { { "hum", "relativeHumidityMeasurement" }, { "pres", "atmosphericPressureMeasurement" } }
 local function show_room(parent)
   local child = parent:get_child_by_parent_assigned_key(ROOM_KEY)
   if child and faulty(parent, FAULT_ROOM) then return go_offline(child, false, true) end   -- 글자 칸이 없는 기기
-  local v = hub_state(parent).room
+  local s = hub_state(parent)
+  local v = s.room
   if not child or not v then return end
+  local caps = {}
+  for _, o in ipairs(ROOM_OPT) do
+    local seen = (s.room_seen and s.room_seen[o[1]]) or child:get_field("room_" .. o[1]) == true
+    if seen and child:get_field("room_" .. o[1]) ~= true then child:set_field("room_" .. o[1], true, { persist = true }) end
+    if seen then caps[#caps + 1] = o[2] end
+  end
+  local sig = "lynnai-room|" .. table.concat(caps, ",")
+  if applied[child.id] ~= sig then                         -- 센서가 보내는 값에 맞는 칸 구성(바뀔 때만)
+    applied[child.id] = sig
+    child:try_update_metadata({ profile = "lynnai-room", optional_component_capabilities = { { "main", caps } } })
+  end
   mark_online(child)
   local items = { { capabilities.temperatureMeasurement.temperature, { value = math.floor(v[1] / 10 + 0.5) / 10, unit = "C" } } }
   if v[2] ~= -32768 then      -- 습도가 없는 센서(MPL3115A2 등)는 허브가 습도 자리에 -32768 을 보낸다 → 습도는 안 보낸다
     items[2] = { capabilities.relativeHumidityMeasurement.humidity, { value = math.floor(v[2] / 100 + 0.5) } }
   end
   emit_group(child, "main", items)
+  -- 기압은 따로 보낸다(기압이 0.1 hPa 씩 흔들릴 때마다 온습도를 다시 보내지 않게)
+  if v[3] then emit_group(child, "main", { { capabilities.atmosphericPressureMeasurement.atmosphericPressure, { value = v[3] / 10, unit = "hPa" } } }) end
 end
 
 local function on_room(parent, b)
-  hub_state(parent).room = { string.unpack("<i2i2", b) }
+  if #b < 4 then return end
+  local s = hub_state(parent)
+  local t, h = string.unpack("<i2i2", b)
+  local pres
+  if #b >= 6 then
+    pres = string.unpack("<I2", b, 5)
+    if pres == 0 then pres = nil end
+  end
+  s.room = { t, h, pres }
+  s.room_seen = s.room_seen or {}
+  if h ~= -32768 then s.room_seen.hum = true end
+  if pres then s.room_seen.pres = true end
   if not visible(parent, BIT.room) then return end
   create_child(parent, ROOM_KEY, "다용도실 온습도", "lynnai-room", "sht31")
   show_room(parent)
@@ -1333,8 +1364,8 @@ local function on_gas(parent, b)
   show_gas(parent)
 end
 
-local PLUGIN_CHILD = { [1] = { key = ROOM_KEY, field = "room" }, [2] = { key = GAS_KEY, field = "gas" },
-  [4] = { key = WATER_KEY, field = "water" } }
+local PLUGIN_CHILD = { { bit = 1, key = ROOM_KEY, field = "room", also = "room_seen" }, { bit = 2, key = GAS_KEY, field = "gas" },
+  { bit = 4, key = WATER_KEY, field = "water" } }
 local function on_plugins(parent, b)
   if #b == 0 then return end                         -- 빈 알림 하나로 온습도·가스 기기를 지우지 않는다
   local m = b:byte(1) or 0
@@ -1343,9 +1374,10 @@ local function on_plugins(parent, b)
   local was_pause = s.plug_pause or 0
   s.plug_fault = b:byte(2) or 0                      -- 옛 펌웨어는 첫 바이트만 보낸다 → 고장 없음
   s.plug_pause = b:byte(3) or 0                      -- 그 가운데 사용자가 멈춘 것(관리 화면의 ⏸) — 이유 글자만 다르다
-  for bit, p in pairs(PLUGIN_CHILD) do
-    if (m & bit) == 0 then
+  for _, p in ipairs(PLUGIN_CHILD) do
+    if (m & p.bit) == 0 then
       s[p.field] = nil
+      if p.also then s[p.also] = nil end
       local child = parent:get_child_by_parent_assigned_key(p.key)
       if child then delete_child(child) end
     end

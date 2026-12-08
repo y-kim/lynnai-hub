@@ -176,6 +176,9 @@
       "humidity": {
         "name": "Humidity"
       },
+      "pressure": {
+        "name": "Pressure"
+      },
       "gas_total": {
         "name": "Meter reading"
       },

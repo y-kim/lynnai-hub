@@ -513,3 +513,37 @@ async def test_freeze_protection_from_the_hub(hass: HomeAssistant, entry, fake_h
     await _settle(hass, lambda: hass.states.get(f"binary_sensor.{hub}_freeze_protection").state == "off")
     assert hass.states.get(f"sensor.{hub}_outdoor_temperature").state == "unavailable"
 
+
+async def test_room_pressure(hass: HomeAssistant, entry, fake_hub):
+    """Pressure appears on the room sensor only once the hub sends it (older firmware never does)."""
+    s = hass.states
+    assert s.get("sensor.room_sensor_temperature").state == "25.3"
+    assert s.get("sensor.room_sensor_pressure") is None
+    await fake_hub.push(0x03, struct.pack("<hhH", 2534, 3410, 10132))
+    await _settle(hass, lambda: s.get("sensor.room_sensor_pressure") is not None)
+    pres = s.get("sensor.room_sensor_pressure")
+    assert pres.state == "1013.2" and pres.attributes["unit_of_measurement"] == "hPa"
+    assert pres.attributes["device_class"] == "atmospheric_pressure"
+    assert s.get("sensor.room_sensor_humidity").state == "34"
+
+
+async def test_room_sensor_without_humidity(hass: HomeAssistant, fake_hub):
+    """A sensor without humidity but with pressure (MPL3115A2): temperature and pressure only."""
+    fake_hub.tokens.add(TOKEN)
+    fake_hub.seed()
+    fake_hub.on_hello = [(c, struct.pack("<hhH", 2400, -32768, 9950) if c == 0x03 else b) for c, b in fake_hub.on_hello]
+    e = MockConfigEntry(
+        domain=DOMAIN, unique_id=HUB_ID, title="LYNNAI Hub",
+        data={"host": "127.0.0.1", "port": fake_hub.port, "token": TOKEN, "hub_id": HUB_ID},
+    )
+    e.add_to_hass(hass)
+    with patch("custom_components.lynnai_hub.discover", return_value={}):
+        assert await hass.config_entries.async_setup(e.entry_id)
+        await _settle(hass, lambda: hass.states.get("sensor.room_sensor_pressure") is not None)
+        s = hass.states
+        assert s.get("sensor.room_sensor_temperature").state == "24.0"
+        assert s.get("sensor.room_sensor_pressure").state == "995.0"
+        assert s.get("sensor.room_sensor_humidity") is None
+        await hass.config_entries.async_unload(e.entry_id)
+        await hass.async_block_till_done()
+

@@ -44,6 +44,13 @@
     },
     {
       "component": "main",
+      "capability": "atmosphericPressureMeasurement",
+      "version": 1,
+      "values": [],
+      "patch": []
+    },
+    {
+      "component": "main",
       "capability": "refresh",
       "version": 1,
       "values": [],
@@ -66,6 +73,23 @@
         "version": 1,
         "values": [],
         "patch": [],
+        "exclusion": []
+      },
+      {
+        "component": "main",
+        "capability": "atmosphericPressureMeasurement",
+        "version": 1,
+        "values": [],
+        "patch": [
+          {
+            "op": "replace",
+            "path": "/0/numberField/range",
+            "value": [
+              800,
+              1100
+            ]
+          }
+        ],
         "exclusion": []
       }
     ],

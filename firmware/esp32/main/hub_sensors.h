@@ -27,6 +27,8 @@ typedef struct {
     uint32_t burn_s;                                      /* 마지막 펄스 뒤로 보일러가 연소한 시간(초) */
 } gas_view_t;
 bool hub_sensors_room(float *t, float *h, int *age_s);  /* 마지막 온습도, 없으면 false. 습도가 없는 센서면 *h = NAN */
+/* 마지막 기압(hPa) — 없으면 false */
+bool hub_sensors_room_pressure(float *p_hpa);
 void hub_sensors_room_test(char *out, size_t cap);      /* 세 센서를 한 번씩 읽어 본 결과(JSON) — 고른 종류·멈춤과 무관 */
 void hub_sensors_room_info(char *out, size_t cap);      /* 온습도계 설정·상태(JSON 한 덩이): 종류·멈춤·고장·선에서 찾은 센서 */
 /* 펄스마다 센 '직전 펄스 뒤 연소한 시간' 분포(JSON 한 덩이): 경고 한도를 정하려고 — {edges_s, heat[], with_hw[], max_*} */

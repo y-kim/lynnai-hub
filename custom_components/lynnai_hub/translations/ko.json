@@ -176,6 +176,9 @@
       "humidity": {
         "name": "습도"
       },
+      "pressure": {
+        "name": "기압"
+      },
       "gas_total": {
         "name": "계량기 지침"
       },

@@ -41,14 +41,18 @@ static const plugin_t PLUGINS[] = {
     {
         .id = "room", .bit = PLUG_ROOM, .name = "온습도계", .def_on = false,
         .help = "센서를 목록에서 고르면 어느 핀을 어디에 이을지 아래에 나옵니다. 세 센서는 같은 네 선에 나란히 이어도 "
-                "됩니다(읽는 것은 고른 하나). 선을 만질 때는 ⏸ 로 멈추고 하세요.",
+                "됩니다 — 온도·습도·기압을 각각 어느 센서에서 읽을지 고릅니다(선에서 찾은 센서는 위 상태 줄에). "
+                "선을 만질 때는 ⏸ 로 멈추고 하세요.",
         .fields = {
-            { "type", "센서", 0, 0, 2, false, "SHT31|BME280|MPL3115A2" },    /* 순서 = hub_sensors.c 의 RS_* */
+            /* type 은 예전부터 '읽을 센서' — 이제는 온도를 읽을 센서(저장값 그대로 이어짐). 순서 = hub_sensors.c 의 RS_* */
+            { "type", "온도 센서", 0, 0, 2, false, "SHT31|BME280|MPL3115A2" },
+            { "hsrc", "습도 센서", 0, 0, 3, false, "온도 센서와 같은 것(습도가 있으면)|SHT31|BME280|안 씀" },
+            { "psrc", "기압 센서", 0, 0, 2, false, "안 씀|BME280|MPL3115A2" },
             { "sda", "SDA 핀", 6, 0, 30, true },
             { "scl", "SCL 핀", 7, 0, 30, true },
             { "every", "재는 간격 (초)", 60, 10, 3600, false },
         },
-        .nfields = 4,
+        .nfields = 6,
     },
     {
         .id = "gas", .bit = PLUG_GAS, .name = "가스 계량기 (리드 스위치)", .def_on = false,
@@ -96,6 +100,8 @@ static hub_plugin_note_fn s_act_note[NPLUG];
 static const char *s_head_label[NPLUG];
 static hub_plugin_note_fn s_head_fn[NPLUG];
 static hub_plugin_status_fn s_stat_fn[NPLUG];
+static hub_plugin_form_fn s_form_fn[NPLUG];
+static hub_plugin_form_apply_fn s_form_apply[NPLUG];
 
 static const plugin_t *find(const char *id, int *idx)
 {
@@ -144,6 +150,15 @@ void hub_plugin_register_status(const char *id, hub_plugin_status_fn fn)
     int i;
     if (find(id, &i)) {
         s_stat_fn[i] = fn;
+    }
+}
+
+void hub_plugin_register_form(const char *id, hub_plugin_form_fn render, hub_plugin_form_apply_fn apply)
+{
+    int i;
+    if (find(id, &i)) {
+        s_form_fn[i] = render;
+        s_form_apply[i] = apply;
     }
 }
 
@@ -353,6 +368,9 @@ void hub_plugins_render(char *o, size_t cap)
         cat(o, cap, t);
         for (int f = 0; f < p->nfields; f++) {
             field_html(o, cap, &p->fields[f], s_val[i][f]);
+        }
+        if (s_form_fn[i]) {                         /* 플러그인 자기 칸(예: 찾은 센서마다 역할) */
+            s_form_fn[i](o, cap);
         }
         cat(o, cap, "<button name=op value=save class=sv>저장</button></form>");
         if (s_act_fn[i]) {                          /* 즉시 동작(예: 계량기 숫자 맞추기)은 따로 */
@@ -634,6 +652,9 @@ bool hub_plugins_apply(const char *form, char *err, size_t errlen)
         s_pz[idx] = false;
     }
     memcpy(s_val[idx], vals, sizeof(vals));
+    if (on && !strcmp(op, "save") && s_form_apply[idx] && !s_form_apply[idx](form, err, errlen)) {
+        return false;                                /* 표의 칸들은 저장됐다 — 플러그인 자기 칸만 실패(까닭은 err) */
+    }
     ESP_LOGI(TAG, "%s %s", p->name, !on ? "삭제" : !strcmp(op, "add") ? "추가" : "저장");
     /* 추가했으면 쓰게 된 핀을 알린다(배선할 곳) — 기본 핀이 쓰이고 있어 바꾼 것도 같이. 성공이어도 err 에 쓴다(알림 글) */
     if (on && !strcmp(op, "add")) {

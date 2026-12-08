@@ -6,9 +6,9 @@
     { pins: [['VIN', '3V3'], ['GND', 'GND'], ['SCL', 'scl'], ['SDA', 'sda']], nc: 'ADR · ALR · RST',
       note: '보드형 모듈은 저항이 이미 있습니다. I2C 주소 0x44.' },
     { pins: [['VIN · VCC', '3V3'], ['GND', 'GND'], ['SCK · SCL', 'scl'], ['SDI · SDA', 'sda']], nc: '3Vo · CS(CSB) · SDO',
-      note: '모듈에 따라 이름이 다릅니다: SCK = SCL, SDI = SDA. CS 는 비워 두어야 I2C 로 동작합니다. 주소(0x76·0x77)는 자동으로 찾습니다. BMP280 이면 온도만 나옵니다.' },
+      note: '모듈에 따라 이름이 다릅니다: SCK = SCL, SDI = SDA. CS 는 비워 두어야 I2C 로 동작합니다. 주소(0x76·0x77)는 자동으로 찾습니다. BMP280 이면 습도가 없습니다(온도·기압).' },
     { pins: [['VIN', '3V3'], ['GND', 'GND'], ['SCL', 'scl'], ['SDA', 'sda']], nc: '3Vo · INT1 · INT2',
-      note: '기압·온도 센서라 온도만 나옵니다(습도 없음). I2C 주소 0x60.' }
+      note: '기압·온도 센서입니다(습도 없음). I2C 주소 0x60.' }
   ];
   document.querySelectorAll('select[name=type]').forEach(function (sel) {
     var f = sel.form, sda = f.querySelector('[name=sda]'), scl = f.querySelector('[name=scl]');
@@ -52,5 +52,22 @@
     }
     pin.addEventListener('input', draw);
     draw();
+  });
+})();
+
+/* 온습도계 카드: 고르는 칸(온도·습도·기압 센서)에서 선에 없는 센서에 '— 선에 없음' 을 붙인다.
+ * _found = 선에서 찾은 센서 비트(1 SHT31 2 BME280 4 MPL3115A2, -1 = 아직 모름). 칸의 값 → 센서 번호(-1 = 센서 아님) */
+(function () {
+  var M = { type: [0, 1, 2], hsrc: [-1, 0, 1, -1], psrc: [-1, 1, 2] };
+  document.querySelectorAll('input[name=_found]').forEach(function (fi) {
+    var m = parseInt(fi.value, 10), f = fi.form;
+    if (!f || !(m >= 0)) return;
+    Object.keys(M).forEach(function (k) {
+      var s = f.querySelector('select[name=' + k + ']');
+      if (!s) return;
+      M[k].forEach(function (r, i) {
+        if (r >= 0 && !(m & (1 << r)) && s.options[i]) s.options[i].text += ' — 선에 없음';
+      });
+    });
   });
 })();

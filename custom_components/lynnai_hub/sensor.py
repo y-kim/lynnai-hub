@@ -1,4 +1,4 @@
-"""Sensors wired to the hub (room temperature/humidity, gas meter, heating water), the boiler's gas bill and the hub's own status."""
+"""Sensors wired to the hub (room temperature/humidity/pressure, gas meter, heating water), the boiler's gas bill and the hub's own status."""
 
 from __future__ import annotations
 
@@ -6,7 +6,14 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorEntityDescription, SensorStateClass
-from homeassistant.const import PERCENTAGE, EntityCategory, UnitOfTemperature, UnitOfVolume, UnitOfVolumeFlowRate
+from homeassistant.const import (
+    PERCENTAGE,
+    EntityCategory,
+    UnitOfPressure,
+    UnitOfTemperature,
+    UnitOfVolume,
+    UnitOfVolumeFlowRate,
+)
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util import dt as dt_util
@@ -35,6 +42,13 @@ SENSORS = (
         device_class=SensorDeviceClass.HUMIDITY, native_unit_of_measurement=PERCENTAGE,
         state_class=SensorStateClass.MEASUREMENT,
         value=lambda hub: hub.room.humidity if hub.room else None,
+    ),
+    # Pressure comes from whichever sensor the hub assigns (BME280, MPL3115A2; hub v1.4+).
+    LynnaiSensorDescription(
+        key="pressure", plugin="room", bit=p.PLUGIN_ROOM,
+        device_class=SensorDeviceClass.ATMOSPHERIC_PRESSURE, native_unit_of_measurement=UnitOfPressure.HPA,
+        state_class=SensorStateClass.MEASUREMENT, suggested_display_precision=1,
+        value=lambda hub: hub.room.pressure if hub.room else None,
     ),
     # Heating water, measured on the outside of the supply/return pipes (a little below the water itself).
     LynnaiSensorDescription(
@@ -97,7 +111,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: LynnaiConfigEntry, async
             source = {"room": hub.room, "gas": hub.gas, "water": hub.water}[d.plugin]
             if source is None:
                 continue
-            if d.key == "humidity" and hub.room.humidity is None:    # a sensor without humidity (e.g. MPL3115A2)
+            # only what the hub has sent: a sensor without humidity (e.g. MPL3115A2) or pressure (SHT31), older firmware
+            if d.plugin == "room" and d.key != "temperature" and d.value(hub) is None:
                 continue
             if d.plugin == "water" and d.value(hub) is None:          # one probe only: no other side, no difference
                 continue

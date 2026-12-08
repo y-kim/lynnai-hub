@@ -29,6 +29,11 @@ bool hub_plugins_action(const char *form, char *msg, size_t msglen);   /* POST /
 /* 플러그인이 등록하는 '지금 상태'(관리 화면 카드에 한 줄): out 에 문구를 쓰고, 정상이면 true(오프라인이면 false) */
 typedef bool (*hub_plugin_status_fn)(char *out, size_t cap);
 void hub_plugin_register_status(const char *id, hub_plugin_status_fn fn);
+/* 설정 폼 안에 플러그인이 자기 칸을 더 그릴 때(예: 찾은 센서마다 역할 고르기). render 는 저장 버튼 앞에 HTML 을 덧붙이고
+ * (out 끝에 strlcat), apply 는 '저장' 때 표의 칸들을 저장한 뒤 폼 전체를 받는다(실패면 false + err). */
+typedef void (*hub_plugin_form_fn)(char *out, size_t cap);
+typedef bool (*hub_plugin_form_apply_fn)(const char *form, char *err, size_t errlen);
+void hub_plugin_register_form(const char *id, hub_plugin_form_fn render, hub_plugin_form_apply_fn apply);
 
 void hub_plugins_load(void);
 bool hub_plugin_enabled(const char *id);

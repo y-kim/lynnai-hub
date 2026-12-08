@@ -122,3 +122,12 @@ def test_cold_rooms_outdoor_condition():
     assert hub.cold_rooms("a1b2c3") == [("d4e5f6", "z1")]                      # 1.5 °C now but −0.2 °C in an hour
     hub.handle_message(p.CMD_FREEZE, _freeze(0, 0x7FFF, 0x7FFF, []))
     assert hub.cold_rooms("a1b2c3") == [("d4e5f6", "z1")]                      # outdoor unknown: condition ignored
+
+
+def test_room_pressure_keeps_its_last_value():
+    hub = LynnaiHub("X")
+    hub.handle_message(p.CMD_ROOM, struct.pack("<hhH", 2250, 4000, 10132))
+    hub.handle_message(p.CMD_ROOM, struct.pack("<hhH", 2260, 4000, 0))             # pressure missing this time
+    assert (hub.room.temperature, hub.room.pressure) == (22.6, 1013.2)
+    hub.handle_message(p.CMD_ROOM, struct.pack("<hh", 2270, 4000))                 # a 4-byte frame keeps them too
+    assert hub.room.pressure == 1013.2

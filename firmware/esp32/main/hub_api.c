@@ -476,18 +476,20 @@ static esp_err_t state_get(httpd_req_t *req)
     float tc, rh;
     int age;
     if (hub_sensors_room(&tc, &rh, &age)) {
-        if (isnan(rh)) {                            /* 습도가 없는 센서(MPL3115A2 등) */
-            CHUNK("\"room_sensor\":{\"temp\":%.2f,\"hum\":null,\"age_s\":%d},", tc, age);
-        } else {
-            CHUNK("\"room_sensor\":{\"temp\":%.2f,\"hum\":%.1f,\"age_s\":%d},", tc, rh, age);
-        }
+        char hs[12] = "null", ps[16] = "null";   /* 고르지 않았거나 못 읽은 값은 null */
+        float ph;
+        if (!isnan(rh)) snprintf(hs, sizeof(hs), "%.1f", rh);
+        if (hub_sensors_room_pressure(&ph)) snprintf(ps, sizeof(ps), "%.1f", ph);
+        CHUNK("\"room_sensor\":{\"temp\":%.2f,\"hum\":%s,\"pressure\":%s,\"age_s\":%d},", tc, hs, ps, age);
     } else {
         CHUNK("\"room_sensor\":null,");
     }
     {
-        char ri[200];
+        char ri[320];                               /* 값마다 읽는 센서까지 — line(256 B)보다 길 수 있어 따로 */
         hub_sensors_room_info(ri, sizeof(ri));
-        CHUNK("\"room_plugin\":%s,", ri);
+        httpd_resp_sendstr_chunk(req, "\"room_plugin\":");
+        httpd_resp_sendstr_chunk(req, ri);
+        httpd_resp_sendstr_chunk(req, ",");
     }
     {   /* 난방수 온도계(공급·환수, °C — 없는 쪽은 null). delta = 공급 − 환수 */
         float ws, wr;
@@ -704,6 +706,10 @@ static esp_err_t metrics_get(httpd_req_t *req)
         CHUNK("# TYPE lynnai_room_temperature_celsius gauge\nlynnai_room_temperature_celsius %.2f\n", tc);
         if (!isnan(rh)) {
             CHUNK("# TYPE lynnai_room_humidity_percent gauge\nlynnai_room_humidity_percent %.1f\n", rh);
+        }
+        float ph;
+        if (hub_sensors_room_pressure(&ph)) {
+            CHUNK("# TYPE lynnai_room_pressure_hpa gauge\nlynnai_room_pressure_hpa %.1f\n", ph);
         }
     }
     {

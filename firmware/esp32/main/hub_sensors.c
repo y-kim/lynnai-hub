@@ -1,11 +1,13 @@
 /*
- * hub_sensors.c -- 허브에 직접 꽂는 센서: 온습도계(SHT31·BME280·MPL3115A2 중 하나) + 가스 계량기 펄스(리드 스위치).
+ * hub_sensors.c -- 허브에 직접 꽂는 센서: 온습도계(SHT31·BME280·MPL3115A2) + 가스 계량기 펄스(리드 스위치).
  * Pi 의 roomsensor.py / gasmeter.py 를 옮긴 것. 값은 hub_uplink 로 SmartThings 에 보낸다(Zigbee/LAN).
  *
  * 각각 '플러그인'이라 관리 화면(/admin)에서 추가·삭제하고 핀을 바꾼다(hub_plugins.c, 기본값 아래).
- *   온습도계  : 종류는 관리 화면에서 고른다. 모두 I2C — SDA = GPIO6, SCL = GPIO7, 3.3V. 1분마다 잰다.
- *              SHT31 0x44 · BME280 0x76/0x77(BMP280 이면 온도만) · MPL3115A2 0x60(온도만, 습도 없음)
- *              주소가 서로 달라 같은 네 선에 나란히 물려도 된다(읽는 것은 고른 하나).
+ *   온습도계  : 모두 I2C — SDA = GPIO6, SCL = GPIO7, 3.3V. 1분마다 잰다.
+ *              SHT31 0x44(온도·습도) · BME280 0x76/0x77(온도·습도·기압, BMP280 이면 습도 없음) · MPL3115A2 0x60(온도·기압)
+ *              주소가 서로 달라 같은 네 선에 나란히 물려도 된다. 온도·습도·기압을 각각 어느 센서에서 읽을지
+ *              관리 화면에서 고른다(type = 온도 센서, hsrc·psrc).
+ *              보고 HUB_RK_CMD_ROOM [온도 s16][습도 s16][기압 u16 1/10 hPa] — 옛 드라이버는 앞의 둘만.
  *   가스 계량기: 리드 스위치 한쪽 = GPIO10, 다른 쪽 = GND (내부 풀업). 1펄스 = 0.01 m³.
  *              닫힘 0.1초 이상 + 그 전에 열림 0.3초 이상이어야 1개로 센다(접점 떨림·자석 앞 정지 대비).
  *              누적 개수와 보정값(계량기 숫자)은 NVS 에 저장해 재부팅해도 이어진다.
@@ -100,7 +102,8 @@ static volatile uint32_t s_gas_closed_ms;     /* 마지막으로 닫혀 있던 �
 /* 지금 돌고 있는 설정(바뀐 센서만 다시 적용하려고 비교용) */
 static bool s_run_gas_on, s_run_room_on;
 static int s_run_gas_pin = -1, s_run_sda = -1, s_run_scl = -1, s_run_rtype = -1;
-static int16_t s_room_t100, s_room_h100;      /* 마지막 온습도(서버 API 용). 습도가 없는 센서면 h100 = NO_HUM */
+static int16_t s_room_t100, s_room_h100;      /* 마지막 온습도(서버 API 용). 습도가 없으면 h100 = NO_HUM */
+static uint16_t s_room_p10;                   /* 기압 1/10 hPa, 0 = 없음 */
 static int64_t s_room_at_us;
 static volatile bool s_room_fault, s_gas_fault;
 static volatile int s_room_fails;             /* 연속 읽기 실패 */
@@ -560,13 +563,15 @@ enum { RS_SHT31, RS_BME280, RS_MPL3115A2, RS_N };
 static const char *const RS_NAME[RS_N] = { "SHT31", "BME280", "MPL3115A2" };
 #define NO_HUM INT16_MIN                /* 습도가 없는 센서: 보고의 습도 자리에 이 값(드라이버가 습도를 건너뛴다) */
 
-static int s_rtype;                     /* 지금 도는 온습도 태스크가 쓰는 종류 */
+static int s_rtype;                     /* 온도를 읽는 센서(설정 type) */
+static volatile int s_hsrc, s_psrc;   /* 습도 0 온도 센서와 같은 것 1 SHT31 2 BME280 3 안 씀 / 기압 0 안 씀 1 BME280 2 MPL3115A2 */
 static i2c_master_bus_handle_t s_bus;
-static i2c_master_dev_handle_t s_dev;
-static bool s_dev_ready;                /* 칩 확인·보정값 읽기까지 끝났나(읽기가 실패하면 처음부터 다시) */
+static i2c_master_dev_handle_t s_dev[RS_N];   /* 센서마다 자기 주소의 장치(같은 버스에 나란히) */
+static bool s_dev_ready[RS_N];          /* 칩 확인·보정값 읽기까지 끝났나(읽기가 실패하면 처음부터 다시) */
+#define NO_P10  0                       /* 기압 없음(보고의 기압 자리, 1/10 hPa) */
 
-/* I2C 버스를 열고 addrs 가운데 응답하는 주소에 붙는다. 주소가 하나면 묻지 않고 그 주소로(읽을 때 실패로 드러난다) */
-static bool i2c_open(const uint8_t *addrs, int n)
+/* I2C 버스를 열고 ty 센서의 장치를 붙인다(addrs 가운데 응답하는 주소에). 주소가 하나면 묻지 않고(읽을 때 실패로 드러난다) */
+static bool i2c_open(int ty, const uint8_t *addrs, int n)
 {
     i2c_master_bus_config_t bc = {
         .i2c_port = -1,
@@ -580,7 +585,7 @@ static bool i2c_open(const uint8_t *addrs, int n)
         s_bus = NULL;
         return false;
     }
-    if (s_dev) {
+    if (s_dev[ty]) {
         return true;
     }
     uint8_t addr = addrs[0];
@@ -595,106 +600,130 @@ static bool i2c_open(const uint8_t *addrs, int n)
         addr = addrs[i];
     }
     i2c_device_config_t dc = { .dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = addr, .scl_speed_hz = 100000 };
-    if (i2c_master_bus_add_device(s_bus, &dc, &s_dev) != ESP_OK) {
-        s_dev = NULL;
+    if (i2c_master_bus_add_device(s_bus, &dc, &s_dev[ty]) != ESP_OK) {
+        s_dev[ty] = NULL;
         return false;
     }
-    s_dev_ready = false;
+    s_dev_ready[ty] = false;
     return true;
 }
 
-static bool reg_rd(uint8_t reg, uint8_t *d, int n) { return i2c_master_transmit_receive(s_dev, &reg, 1, d, n, 100) == ESP_OK; }
-static bool reg_wr(uint8_t reg, uint8_t v)
+static void dev_drop(int ty)
 {
-    const uint8_t b[2] = { reg, v };
-    return i2c_master_transmit(s_dev, b, 2, 100) == ESP_OK;
+    if (s_dev[ty]) {
+        i2c_master_bus_rm_device(s_dev[ty]);
+        s_dev[ty] = NULL;
+    }
+    s_dev_ready[ty] = false;
 }
 
+static bool reg_rd(int ty, uint8_t reg, uint8_t *d, int n) { return i2c_master_transmit_receive(s_dev[ty], &reg, 1, d, n, 100) == ESP_OK; }
+static bool reg_wr(int ty, uint8_t reg, uint8_t v)
+{
+    const uint8_t b[2] = { reg, v };
+    return i2c_master_transmit(s_dev[ty], b, 2, 100) == ESP_OK;
+}
+
+/* 센서 하나를 한 번 읽은 값. 없는 것은 has_* = false */
+typedef struct {
+    float t, h, p;                      /* °C · % · Pa */
+    bool has_h, has_p;
+} rs_val_t;
+
 /* ---- SHT31 ---- */
-static bool sht_read(float *t, float *h)
+static bool sht_read(rs_val_t *v)
 {
     static const uint8_t ADDR[] = { SHT_ADDR };
     const uint8_t cmd[2] = { 0x24, 0x00 };              /* 한 번 재기, 높은 정밀도, 클럭 늘이기 없음 */
     uint8_t d[6];
-    if (!i2c_open(ADDR, 1) || i2c_master_transmit(s_dev, cmd, 2, 100) != ESP_OK) {
+    if (!i2c_open(RS_SHT31, ADDR, 1) || i2c_master_transmit(s_dev[RS_SHT31], cmd, 2, 100) != ESP_OK) {
         return false;
     }
     vTaskDelay(pdMS_TO_TICKS(20));
-    if (i2c_master_receive(s_dev, d, 6, 100) != ESP_OK || crc8(d, 2) != d[2] || crc8(d + 3, 2) != d[5]) {
+    if (i2c_master_receive(s_dev[RS_SHT31], d, 6, 100) != ESP_OK || crc8(d, 2) != d[2] || crc8(d + 3, 2) != d[5]) {
         return false;
     }
-    *t = -45 + 175 * ((d[0] << 8) | d[1]) / 65535.0f;
-    *h = 100 * ((d[3] << 8) | d[4]) / 65535.0f;
+    v->t = -45 + 175 * ((d[0] << 8) | d[1]) / 65535.0f;
+    v->h = 100 * ((d[3] << 8) | d[4]) / 65535.0f;
+    v->has_h = true;
     return true;
 }
 
-/* ---- BME280 (같은 자리의 BMP280 은 습도가 없다 — 온도만) ---- */
+/* ---- BME280 (같은 자리의 BMP280 은 습도가 없다 — 온도·기압만) ---- */
 static bme_cal_t s_bme;
 
-static bool bme_read(float *t, float *h, bool *has_h)
+static bool bme_read(rs_val_t *v)
 {
     static const uint8_t ADDR[] = { 0x76, 0x77 };
-    if (!i2c_open(ADDR, 2)) {
+    const int B = RS_BME280;
+    if (!i2c_open(B, ADDR, 2)) {
         return false;
     }
-    if (!s_dev_ready) {
-        uint8_t id = 0, c[6], h1 = 0, hb[7] = { 0 };
-        if (!reg_rd(0xD0, &id, 1) || (id != 0x60 && id != 0x58 && id != 0x57 && id != 0x56) || !reg_rd(0x88, c, 6)) {
+    if (!s_dev_ready[B]) {
+        uint8_t id = 0, c[24], h1 = 0, hb[7] = { 0 };
+        if (!reg_rd(B, 0xD0, &id, 1) || (id != 0x60 && id != 0x58 && id != 0x57 && id != 0x56) || !reg_rd(B, 0x88, c, 24)) {
             return false;                           /* 0x60 = BME280, 0x56~0x58 = BMP280 */
         }
         s_bme.hum = id == 0x60;
-        if (s_bme.hum && (!reg_rd(0xA1, &h1, 1) || !reg_rd(0xE1, hb, 7))) {
+        if (s_bme.hum && (!reg_rd(B, 0xA1, &h1, 1) || !reg_rd(B, 0xE1, hb, 7))) {
             return false;
         }
         bme280_unpack(&s_bme, c, h1, hb);
-        s_dev_ready = true;
+        s_dev_ready[B] = true;
     }
     uint8_t d[8] = { 0 };
-    bool ok = (!s_bme.hum || reg_wr(0xF2, 0x01)) && reg_wr(0xF4, 0x25);    /* 습도·온도·기압 1회씩, 한 번 재고 잠들기 */
+    bool ok = (!s_bme.hum || reg_wr(B, 0xF2, 0x01)) && reg_wr(B, 0xF4, 0x25);    /* 습도·온도·기압 1회씩, 한 번 재고 잠들기 */
     if (ok) {
         vTaskDelay(pdMS_TO_TICKS(20));
-        ok = reg_rd(0xF7, d, s_bme.hum ? 8 : 6);
+        ok = reg_rd(B, 0xF7, d, s_bme.hum ? 8 : 6);
     }
     int32_t adc_t = ((int32_t)d[3] << 12) | (d[4] << 4) | (d[5] >> 4);
+    int32_t adc_p = ((int32_t)d[0] << 12) | (d[1] << 4) | (d[2] >> 4);
     if (!ok || adc_t == 0x80000) {                  /* 0x80000 = 재지 않음 */
-        s_dev_ready = false;
+        s_dev_ready[B] = false;
         return false;
     }
-    bme280_comp(&s_bme, adc_t, (d[6] << 8) | d[7], t, h);
-    *has_h = s_bme.hum;
+    float h = 0;
+    bme280_comp(&s_bme, adc_t, adc_p, (d[6] << 8) | d[7], &v->t, &v->p, &h);
+    v->has_p = !isnan(v->p) && v->p > 30000 && v->p < 110000;
+    v->has_h = s_bme.hum;
+    v->h = h;
     return true;
 }
 
 /* ---- MPL3115A2 (기압·온도 센서 — 습도 없음) ---- */
-static bool mpl_read(float *t)
+static bool mpl_read(rs_val_t *v)
 {
     static const uint8_t ADDR[] = { 0x60 };
-    if (!i2c_open(ADDR, 1)) {
+    const int M = RS_MPL3115A2;
+    if (!i2c_open(M, ADDR, 1)) {
         return false;
     }
-    if (!s_dev_ready) {
+    if (!s_dev_ready[M]) {
         uint8_t id = 0;
-        if (!reg_rd(0x0C, &id, 1) || id != 0xC4 || !reg_wr(0x13, 0x07)) {   /* 칩 확인, 측정 완료 표시 켜기 */
+        if (!reg_rd(M, 0x0C, &id, 1) || id != 0xC4 || !reg_wr(M, 0x13, 0x07)) {   /* 칩 확인, 측정 완료 표시 켜기 */
             return false;
         }
-        s_dev_ready = true;
+        s_dev_ready[M] = true;
     }
     uint8_t ctl = 0x02, d[5];
-    bool ok = reg_wr(0x26, 0x18) && reg_wr(0x26, 0x1A);                    /* 8회 평균(약 34ms), 한 번 재기 */
+    bool ok = reg_wr(M, 0x26, 0x18) && reg_wr(M, 0x26, 0x1A);              /* 기압계 모드, 8회 평균(약 34ms), 한 번 재기 */
     for (int i = 0; ok && i < 30 && (ctl & 0x02); i++) {                    /* 다 재면 칩이 '재기' 비트를 내린다 */
         vTaskDelay(pdMS_TO_TICKS(10));
-        ok = reg_rd(0x26, &ctl, 1);
+        ok = reg_rd(M, 0x26, &ctl, 1);
     }
-    if (!ok || (ctl & 0x02) || !reg_rd(0x01, d, 5)) {                       /* 기압 3바이트 + 온도 2바이트 */
-        s_dev_ready = false;
+    if (!ok || (ctl & 0x02) || !reg_rd(M, 0x01, d, 5)) {                    /* 기압 3바이트 + 온도 2바이트 */
+        s_dev_ready[M] = false;
         return false;
     }
-    *t = mpl3115_temp(d[3], d[4]);
+    v->t = mpl3115_temp(d[3], d[4]);
+    v->p = mpl3115_pressure(d[0], d[1], d[2]);
+    v->has_p = v->p > 30000 && v->p < 110000;
     return true;
 }
 
-/* 선에 물려 응답하는 센서 찾기(주소만 불러 본다). 여러 개를 나란히 꽂았을 때 무엇이 붙어 있는지 관리 화면에 보여 준다 —
- * 고른 종류가 응답이 없을 때 "선에는 다른 센서가 있다"를 알 수 있다. 0x76/0x77 은 BMP280 일 수도 있다. */
+/* 선에 물려 응답하는 센서 찾기(주소만 불러 본다). 여러 개를 나란히 꽂았을 때 무엇이 붙어 있는지 관리 화면에 보여 주고,
+ * 고르는 칸에 '선에 없음' 을 붙인다. 0x76/0x77 은 BMP280 일 수도 있다. */
 static volatile uint8_t s_found;        /* 비트 = RS_* */
 static SemaphoreHandle_t s_room_mx;     /* 버스를 쓰는 동안: 온습도 태스크의 읽기 ↔ 시험(hub_sensors_room_test) */
 
@@ -731,37 +760,81 @@ static void found_text(char *o, size_t cap)
     }
 }
 
-/* 종류별 읽기. has_h = 습도가 있는 값인가 */
-static bool room_read(float *t, float *h, bool *has_h)
+/* 센서 하나 읽기(종류별) */
+static bool rs_read(int ty, rs_val_t *v)
 {
-    *has_h = true;
-    *h = 0;
-    switch (s_rtype) {
+    memset(v, 0, sizeof(*v));
+    switch (ty) {
     case RS_BME280:
-        return bme_read(t, h, has_h);
+        return bme_read(v);
     case RS_MPL3115A2:
-        *has_h = false;
-        return mpl_read(t);
+        return mpl_read(v);
     default:
-        return sht_read(t, h);
+        return sht_read(v);
     }
 }
+
+/* 설정의 고르기 값 → 센서(RS_*), 없으면 -1 */
+static int hum_sensor(int hsrc) { return hsrc == 1 ? RS_SHT31 : hsrc == 2 ? RS_BME280 : -1; }
+static int baro_sensor(int src) { return src == 1 ? RS_BME280 : src == 2 ? RS_MPL3115A2 : -1; }
 
 /* 옛 온습도 태스크가 끝난 뒤에만 부른다: I2C 버스 정리 */
 static void room_close(void)
 {
-    if (s_dev) {
-        i2c_master_bus_rm_device(s_dev);
-        s_dev = NULL;
+    for (int i = 0; i < RS_N; i++) {
+        dev_drop(i);
     }
     if (s_bus) {
         i2c_del_master_bus(s_bus);
         s_bus = NULL;
     }
-    s_dev_ready = false;
 }
 
 /* ---------------------------------------------------------------- 보내기 */
+
+/* 마지막 값 보내기: [온도 s16 1/100 °C][습도 s16 1/100 %, NO_HUM 없음][기압 u16 1/10 hPa, 0 없음].
+ * 옛 드라이버는 앞의 4바이트만 읽는다 */
+static void room_send(void)
+{
+    int16_t p[3] = { s_room_t100, s_room_h100, (int16_t)s_room_p10 };
+    hub_uplink_send(HUB_RK_CMD_ROOM, (uint8_t *)p, sizeof(p));
+}
+
+/* 한 번 재기: 온도 센서 + 습도·기압에 고른 센서(겹치면 한 번만 읽는다). 온도를 못 읽으면 false */
+static bool room_measure(void)
+{
+    rs_val_t v[RS_N];
+    bool tried[RS_N] = { false }, ok[RS_N] = { false };
+    int hs = s_hsrc == 0 ? s_rtype : hum_sensor(s_hsrc), ps = baro_sensor(s_psrc);
+    const int want[3] = { s_rtype, hs, ps };
+    static uint8_t s_bad2;                              /* 습도·기압 센서가 실패 중(같은 말을 되풀이하지 않게) */
+    for (int k = 0; k < 3; k++) {
+        int ty = want[k];
+        if (ty >= 0 && !tried[ty]) {
+            tried[ty] = true;
+            ok[ty] = rs_read(ty, &v[ty]) || (k && rs_read(ty, &v[ty]));   /* 온도 말고 다른 센서는 한 번 더 해 본다 */
+        }
+    }
+    room_scan();
+    if (!ok[s_rtype]) {
+        return false;
+    }
+    float hum = NAN, pa = NAN;
+    if (hs >= 0 && ok[hs] && v[hs].has_h) hum = v[hs].h;
+    if (ps >= 0 && ok[ps] && v[ps].has_p) pa = v[ps].p;
+    uint8_t bad = 0;
+    for (int k = 1; k < 3; k++) {
+        if (want[k] >= 0 && want[k] != s_rtype && !ok[want[k]]) bad |= 1 << want[k];
+    }
+    if (bad && bad != s_bad2) {
+        ESP_LOGW(TAG, "습도·기압용으로 고른 센서가 응답하지 않음(비트 %02x) — 그 값만 빼고 보냅니다", bad);
+    }
+    s_bad2 = bad;
+    s_room_t100 = (int16_t)lroundf(v[s_rtype].t * 100);
+    s_room_h100 = isnan(hum) ? NO_HUM : (int16_t)lroundf(hum * 100);
+    s_room_p10 = isnan(pa) ? NO_P10 : (uint16_t)lroundf(pa / 10.0f);
+    return true;
+}
 
 /* 온습도계 전용 태스크: 센서 초기화(자기 I2C 버스)·읽기·보고. 가스와 독립. */
 static void room_task(void *arg)
@@ -780,22 +853,18 @@ static void room_task(void *arg)
         if (s_room_dirty) {                            /* 플랫폼이 새로 붙었거나 새로고침을 청함: 다음 읽기를 기다리지 않고 */
             s_room_dirty = false;                      /* 마지막 값을 바로 다시 보낸다(안 그러면 기기가 읽기 간격만큼 늦게 뜬다) */
             if (sht_seen && !s_room_fault && t < next_sht) {
-                int16_t p[2] = { s_room_t100, s_room_h100 };
-                hub_uplink_send(HUB_RK_CMD_ROOM, (uint8_t *)p, sizeof(p));
+                room_send();
             }
         }
         if (t >= next_sht) {
-            float tc = 0, rh = 0;
-            bool has_h = true;
             const char *name = RS_NAME[s_rtype];
             xSemaphoreTake(s_room_mx, portMAX_DELAY);
-            bool got = room_read(&tc, &rh, &has_h);
-            room_scan();
+            bool got = room_measure();
             xSemaphoreGive(s_room_mx);
             if (got) {
                 next_sht = t + (int64_t)s_every_s * 1000000;   /* 간격은 매번 다시 읽음(재시작 불필요) */
                 if (!sht_seen || s_room_fault) {
-                    ESP_LOGI(TAG, "%s %s: %.1f°C %.0f%%%s", name, s_room_fault ? "다시 응답" : "찾음", tc, rh, has_h ? "" : " (습도 없음)");
+                    ESP_LOGI(TAG, "%s %s: %.1f°C", name, s_room_fault ? "다시 응답" : "찾음", s_room_t100 / 100.0f);
                 }
                 sht_seen = true;
                 s_room_fails = 0;
@@ -803,11 +872,8 @@ static void room_task(void *arg)
                     s_room_fault = false;
                     send_plugins();
                 }
-                int16_t p[2] = { (int16_t)(tc * 100), has_h ? (int16_t)(rh * 100) : NO_HUM };
-                s_room_t100 = p[0];
-                s_room_h100 = p[1];
                 s_room_at_us = esp_timer_get_time();
-                hub_uplink_send(HUB_RK_CMD_ROOM, (uint8_t *)p, sizeof(p));
+                room_send();
             } else {
                 int retry = s_room_fault ? ROOM_RETRY_BAD_S : ROOM_RETRY_S;
                 if (retry > s_every_s) {
@@ -856,6 +922,15 @@ bool hub_sensors_room(float *t, float *h, int *age_s)
     return true;
 }
 
+bool hub_sensors_room_pressure(float *p_hpa)
+{
+    if (!s_room_at_us || !hub_plugin_enabled("room") || s_room_p10 == NO_P10) {
+        return false;
+    }
+    *p_hpa = s_room_p10 / 10.0f;
+    return true;
+}
+
 bool hub_sensors_gas(gas_view_t *v, uint32_t *step_l)
 {
     if (!s_lock || !hub_plugin_enabled("gas")) {
@@ -866,14 +941,24 @@ bool hub_sensors_gas(gas_view_t *v, uint32_t *step_l)
     return true;
 }
 
-/* 서버 API(/api/v1/state)용: 온습도계 설정과 지금 상태를 JSON 한 덩이로 */
+/* 서버 API(/api/v1/state)용: 온습도계 설정과 지금 상태를 JSON 한 덩이로. 값마다 읽는 센서(없으면 null) */
+static void src_json(char *o, size_t cap, int ty)
+{
+    if (ty < 0) strlcpy(o, "null", cap);
+    else snprintf(o, cap, "\"%s\"", RS_NAME[ty]);
+}
+
 void hub_sensors_room_info(char *out, size_t cap)
 {
-    char fnd[40];
+    char fnd[40], hs[16], ps[16];
     found_text(fnd, sizeof(fnd));
     bool on = hub_plugin_enabled("room"), pz = hub_plugin_paused("room");
-    snprintf(out, cap, "{\"installed\":%s,\"paused\":%s,\"type\":\"%s\",\"fault\":%s,\"fails\":%d,\"found\":\"%s\"}",
-             on ? "true" : "false", pz ? "true" : "false", RS_NAME[s_run_rtype >= 0 && s_run_rtype < RS_N ? s_run_rtype : 0],
+    int rt = s_run_rtype >= 0 && s_run_rtype < RS_N ? s_run_rtype : 0;
+    src_json(hs, sizeof(hs), s_hsrc == 0 ? rt : hum_sensor(s_hsrc));
+    src_json(ps, sizeof(ps), baro_sensor(s_psrc));
+    snprintf(out, cap, "{\"installed\":%s,\"paused\":%s,\"type\":\"%s\",\"humidity_src\":%s,\"pressure_src\":%s,"
+             "\"fault\":%s,\"fails\":%d,\"found\":\"%s\"}",
+             on ? "true" : "false", pz ? "true" : "false", RS_NAME[rt], hs, ps,
              s_room_fault ? "true" : "false", s_room_fails, s_run_room_on ? fnd : "");
 }
 
@@ -887,40 +972,29 @@ void hub_sensors_room_test(char *out, size_t cap)
         return;
     }
     bool own_bus = !s_run_room_on;                  /* 태스크가 안 도는 중(멈춤·꺼짐) — 버스를 여기서 열고 닫는다 */
-    int keep_type = s_rtype;
+    int keep_type = s_rtype;                        /* 센서마다 자기 장치가 있어 바꿀 일은 없지만 그대로 둔다 */
     if (own_bus) {
         s_sda = hub_plugin_get("room", "sda");
         s_scl = hub_plugin_get("room", "scl");
     }
     int o = snprintf(out, cap, "{\"sda\":%d,\"scl\":%d,\"paused\":%s", s_sda, s_scl, hub_plugin_paused("room") ? "true" : "false");
-    for (int i = 0; i < RS_N && o < (int)cap - 90; i++) {
-        float t = 0, h = 0;
-        bool has_h = true;
-        if (s_dev) {                                /* 종류마다 주소가 달라 장치 핸들을 새로 */
-            i2c_master_bus_rm_device(s_dev);
-            s_dev = NULL;
-        }
-        s_dev_ready = false;
-        s_rtype = i;
-        bool ok = room_read(&t, &h, &has_h) || room_read(&t, &h, &has_h);     /* 한 번은 다시 해 본다 */
+    for (int i = 0; i < RS_N && o < (int)cap - 110; i++) {
+        rs_val_t v;
+        bool ok = rs_read(i, &v) || rs_read(i, &v);     /* 한 번은 다시 해 본다 */
         if (!ok) {
             o += snprintf(out + o, cap - (size_t)o, ",\"%s\":{\"ok\":false}", RS_NAME[i]);
-        } else if (has_h) {
-            o += snprintf(out + o, cap - (size_t)o, ",\"%s\":{\"ok\":true,\"temp\":%.2f,\"hum\":%.1f}", RS_NAME[i], t, h);
-        } else {
-            o += snprintf(out + o, cap - (size_t)o, ",\"%s\":{\"ok\":true,\"temp\":%.2f,\"hum\":null}", RS_NAME[i], t);
+            continue;
         }
+        char h[12] = "null", p[16] = "null";
+        if (v.has_h) snprintf(h, sizeof(h), "%.1f", v.h);
+        if (v.has_p) snprintf(p, sizeof(p), "%.2f", v.p / 100.0f);
+        o += snprintf(out + o, cap - (size_t)o, ",\"%s\":{\"ok\":true,\"temp\":%.2f,\"hum\":%s,\"pressure\":%s}", RS_NAME[i], v.t, h, p);
     }
     room_scan();
     char fnd[40];
     found_text(fnd, sizeof(fnd));
     snprintf(out + o, cap - (size_t)o, ",\"found\":\"%s\"}", fnd);
     s_rtype = keep_type;
-    if (s_dev) {                                    /* 평소 읽기가 자기 종류의 주소로 다시 붙게 */
-        i2c_master_bus_rm_device(s_dev);
-        s_dev = NULL;
-    }
-    s_dev_ready = false;
     if (own_bus) {
         room_close();
         s_found = 0;
@@ -931,28 +1005,40 @@ void hub_sensors_room_test(char *out, size_t cap)
 /* 관리 화면 카드의 상태 줄 */
 static bool room_status(char *out, size_t cap)
 {
-    /* 두 줄: 선에 물려 응답하는 센서들 / 그 가운데 고른 센서와 그 값. 둘째 줄의 ● 는 여기서 붙인다(첫 줄은 그리는 쪽이 붙임) */
+    /* 두 줄: 선에 물려 응답하는 센서들 / 읽은 값과 그 센서. 둘째 줄의 ● 는 여기서 붙인다(첫 줄은 그리는 쪽이 붙임) */
     char fnd[40];
     const char *name = RS_NAME[s_rtype];
     found_text(fnd, sizeof(fnd));
     if (s_room_fault) {
-        snprintf(out, cap, "연결된 센서: %s<br>● 선택된 센서: %s — 응답하지 않습니다. 센서 종류와 배선(3V3·GND·SDA·SCL)을 확인하세요.",
+        snprintf(out, cap, "연결된 센서: %s<br>● 온도 센서 %s — 응답하지 않습니다. 센서 종류와 배선(3V3·GND·SDA·SCL)을 확인하세요.",
                  fnd, name);
         return false;
     }
     if (!s_room_at_us) {
-        snprintf(out, cap, "연결된 센서: 확인 중…<br>● 선택된 센서: %s · 확인 중…", name);
+        snprintf(out, cap, "연결된 센서: 확인 중…<br>● 온도 센서: %s · 확인 중…", name);
         return true;
     }
     int age = (int)((esp_timer_get_time() - s_room_at_us) / 1000000);
-    if (s_room_h100 == NO_HUM) {
-        snprintf(out, cap, "연결된 센서: %s<br>● 선택된 센서: %s · %.1f°C · 습도 없음 (%d초 전)", fnd, name,
-                 s_room_t100 / 100.0f, age);
-    } else {
-        snprintf(out, cap, "연결된 센서: %s<br>● 선택된 센서: %s · %.1f°C · %.0f%% (%d초 전)", fnd, name,
-                 s_room_t100 / 100.0f, s_room_h100 / 100.0f, age);
+    int o = snprintf(out, cap, "연결된 센서: %s<br>● 온도 %.1f°C (%s)", fnd, s_room_t100 / 100.0f, name);
+    int hs = s_hsrc == 0 ? s_rtype : hum_sensor(s_hsrc), ps = baro_sensor(s_psrc);
+    if (hs >= 0 && o < (int)cap) {
+        if (s_room_h100 == NO_HUM) o += snprintf(out + o, cap - (size_t)o, " · 습도 없음 (%s)", RS_NAME[hs]);
+        else o += snprintf(out + o, cap - (size_t)o, " · 습도 %.0f%% (%s)", s_room_h100 / 100.0f, RS_NAME[hs]);
     }
+    if (ps >= 0 && o < (int)cap) {
+        if (s_room_p10 == NO_P10) o += snprintf(out + o, cap - (size_t)o, " · 기압 없음 (%s)", RS_NAME[ps]);
+        else o += snprintf(out + o, cap - (size_t)o, " · 기압 %.1f hPa (%s)", s_room_p10 / 10.0f, RS_NAME[ps]);
+    }
+    if (o < (int)cap) snprintf(out + o, cap - (size_t)o, " (%d초 전)", age);
     return true;
+}
+
+/* 설정 폼 안: 선에서 찾은 센서(비트) — room_wiring.js 가 고르는 칸에 '선에 없음' 을 붙인다 */
+static void room_form(char *o, size_t cap)
+{
+    char t[64];
+    snprintf(t, sizeof(t), "<input type=hidden name=_found value=%d>", s_run_room_on ? (int)s_found : -1);
+    strlcat(o, t, cap);
 }
 
 static bool gas_status(char *out, size_t cap)
@@ -1140,6 +1226,8 @@ static void room_apply(void)
         type = RS_SHT31;
     }
     s_every_s = hub_plugin_get("room", "every");
+    s_hsrc = hub_plugin_get("room", "hsrc");         /* 습도·기압의 센서는 라이브로(다음 읽기부터) */
+    s_psrc = hub_plugin_get("room", "psrc");
     if (want == s_run_room_on && (!want || (sda == s_run_sda && scl == s_run_scl && type == s_run_rtype))) {
         return;                                     /* 켜짐·종류·핀 그대로면 온습도 태스크는 안 건드림 */
     }
@@ -1163,8 +1251,10 @@ static void room_apply(void)
     s_found = 0;
     s_room_fails = 0;
     s_room_at_us = 0;
+    s_room_p10 = NO_P10;
     if (want) {
         hub_plugin_register_status("room", room_status);
+        hub_plugin_register_form("room", room_form, NULL);
         ESP_LOGI(TAG, "온습도계 %s: SDA %d, SCL %d, %d초마다", RS_NAME[type], sda, scl, s_every_s);
         xTaskCreate(room_task, "hub_room", 4096, (void *)(uintptr_t)s_room_gen, 3, NULL);
     } else {

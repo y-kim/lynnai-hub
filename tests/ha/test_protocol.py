@@ -50,6 +50,19 @@ def test_room_and_gas():
     assert p.decode_gas(struct.pack("<5I", 1504, 1523400, 0, 0, 0)).total_m3 == 1523.4
 
 
+def test_room_pressure():
+    r = p.decode_room(struct.pack("<hh", 2534, 3410))                         # older firmware: 4 bytes
+    assert r.pressure is None
+    r = p.decode_room(struct.pack("<hhH", 2534, 3410, 10132))
+    assert (r.temperature, r.humidity, r.pressure) == (25.3, 34, 1013.2)
+    r = p.decode_room(struct.pack("<hhH", 2400, p.NO_HUMIDITY, 9950))          # no humidity
+    assert (r.humidity, r.pressure) == (None, 995.0)
+    r = p.decode_room(struct.pack("<hhH", 2400, 4000, 0))                     # none assigned
+    assert r.pressure is None
+    r = p.decode_room(struct.pack("<hhHh", 2400, 4000, 10131, 352))           # short-lived build with altitude: ignored
+    assert r.pressure == 1013.1 and not hasattr(r, "altitude")
+
+
 def test_links_pairs_plugins():
     links = p.decode_links(bytes([6]) + bytes.fromhex("a1b2c3") + bytes([9]) + bytes.fromhex("d4e5f6"))
     assert links == {(6, "a1b2c3"), (9, "d4e5f6")}
